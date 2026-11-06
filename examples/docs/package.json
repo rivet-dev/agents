@@ -8,6 +8,7 @@
 	"dependencies": {
 		"@aws-sdk/client-s3": "^3.1185.0",
 		"@aws-sdk/s3-request-presigner": "^3.1185.0",
+		"@boxd-sh/sdk": "^0.3.0",
 		"@daytonaio/sdk": "^0.216.0",
 		"@earendil-works/chord": "1.7.0",
 		"@earendil-works/pi-ai": "1.7.0",
