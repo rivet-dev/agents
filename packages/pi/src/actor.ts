@@ -24,6 +24,7 @@ import type {
 	UserActorConfig,
 } from "./actor-types.js";
 import type { PiAnswer } from "./answers.js";
+import type { OpenHarness } from "./host.js";
 import { withExtension } from "./registry.js";
 import {
 	closeHarness,
@@ -34,9 +35,11 @@ import {
 	type PiContext,
 	type PiDatabaseProvider,
 	type PiOptions,
+	piClosedFor,
 	piRuntime,
 	piStopping,
 	type ResolvedPiOptions,
+	resumeOnWake,
 	withPiAccess,
 } from "./runtime.js";
 import { migratePiTables } from "./storage.js";
@@ -289,9 +292,7 @@ export function pi<
 	) =>
 		hook &&
 		((c: PiContext, ...args: TArgs) =>
-			withPiAccess(c, piOptions, () => hook(c, ...args), {
-				opensHarness,
-			}));
+			withPiAccess(c, () => hook(c, ...args), { opensHarness }));
 	// `onWake` opens Pi Durable before `run` starts, so `run` only needs the
 	// getter. It is not a counted call: one that lasts for the whole generation
 	// would hold every sleep's drain until its deadline.
@@ -324,8 +325,8 @@ export function pi<
 		...sharedActorConfig(
 			"pi()",
 			actorConfig,
-			{ slot: PI_RUNTIME, create: createPiRuntime },
-			(c, stop) => closeHarness(c, piOptions, stop),
+			{ slot: PI_RUNTIME, create: () => createPiRuntime(piOptions) },
+			closeHarness,
 			{
 				onSleep: withPi(actorConfig.onSleep, false),
 				onDestroy: withPi(actorConfig.onDestroy, false),
@@ -335,15 +336,15 @@ export function pi<
 		events: { ...(actorConfig.events ?? {}), ...piEvents },
 		actions: {
 			...wrapActions(actorConfig.actions ?? {}, (c: PiContext, action) =>
-				withPiAccess(c, piOptions, action),
+				withPiAccess(c, action),
 			),
 			...actions,
 		},
 		// Opening on wake resumes interrupted work, after the app's own onWake.
 		onWake: async (c: PiContext) => {
-			let harness: Harness;
+			let open: OpenHarness;
 			try {
-				harness = await openOnWake(c, piOptions);
+				open = await openOnWake(c);
 			} catch (error) {
 				// The actor stays up so actions can report the cause, such as a
 				// schema newer than the code. Using c.pi throws it.
@@ -357,7 +358,7 @@ export function pi<
 			try {
 				await userOnWake?.(c);
 			} finally {
-				harness.resume();
+				await resumeOnWake(c, open);
 			}
 		},
 		run: withPiRun(actorConfig.run),
@@ -370,7 +371,7 @@ export function pi<
 			// onDestroy, in no set order, and those close Pi Durable. So a
 			// disconnect during shutdown never uses Pi, and its watches end when
 			// the harness closes.
-			if (c.abortSignal.aborted || piRuntime(c).status !== "open") {
+			if (c.abortSignal.aborted || piClosedFor(c)) {
 				exposePi(c, piStopping());
 				await actorConfig.onDisconnect?.(c, conn);
 				return;

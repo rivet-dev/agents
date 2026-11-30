@@ -122,12 +122,12 @@ export function createPiActions(options: ResolvedPiOptions) {
 	const run = <T>(
 		c: PiContext,
 		body: (harness: Harness, context: Context, waiting: Waiting) => Promise<T>,
-	) => withHarness(c, options, body);
+	) => withHarness(c, body);
 	/** For actions that can start work, which Pi Durable asks a host to arm a wake before. */
 	const runWork = <T>(
 		c: PiContext,
 		body: (harness: Harness, context: Context, waiting: Waiting) => Promise<T>,
-	) => withHarness(c, options, body, { startsWork: true });
+	) => withHarness(c, body, { startsWork: true });
 	const agentChange = (change: PiAgentChange | undefined) =>
 		change === undefined ? undefined : resolveAgentChange(options, change);
 
@@ -489,7 +489,7 @@ export function createPiActions(options: ResolvedPiOptions) {
 
 		pi: {
 			/** Scheduled for Pi Durable's earliest sleeping task. Resumes the tasks that are due. */
-			wake: (c: PiContext) => run(c, () => resumeDueSleeps(c)),
+			wake: (c: PiContext) => resumeDueSleeps(c),
 		},
 	};
 }
