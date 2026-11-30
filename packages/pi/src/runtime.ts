@@ -13,7 +13,6 @@ import {
 	type HarnessOptions,
 	type HarnessSettings,
 	type ModelRef,
-	type Wake,
 } from "@earendil-works/pi-durable";
 import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
@@ -33,18 +32,30 @@ import { SourceCredentialStore } from "./credentials.js";
 import { databaseEnv } from "./database-env.js";
 import { toClientError } from "./errors.js";
 import {
+	type CloseReason,
+	type HostEvent,
+	type HostState,
+	type OpenHarness,
+	type PiClosedReason,
+	type PiStop,
+	step,
+} from "./host.js";
+import {
 	createActorModelRuntime,
 	emptyCredentialStore,
 	type PiModelOptions,
 } from "./models.js";
 import { loadPiSandbox, savePiSandbox } from "./storage.js";
 import { createPiTelemetry, withCallerSpan } from "./tracing.js";
+import { isUsable, WakeSlot } from "./wake.js";
 import {
 	type ConnectionWatches,
 	createConnectionWatches,
 	reattachWatches,
 	stopAllWatches,
 } from "./watches.js";
+
+export type { PiStop } from "./host.js";
 
 export type PiDatabaseProvider = DatabaseProvider<RawAccess>;
 
@@ -59,14 +70,6 @@ export type PiContext = ActorContext<
 	any,
 	any
 >;
-
-/** Whether Pi Durable is open in this actor generation, or why it closed. */
-export type PiStatus = "open" | "sleeping" | "destroyed";
-
-/** How an actor generation stops. A sleep drains until `drainUntil`; a destroy stops at once. */
-export type PiStop =
-	| { reason: "sleep"; drainUntil: number }
-	| { reason: "destroy" };
 
 /** The sandbox Pi's tools run in for this actor generation. */
 export interface ConnectedSandbox {
@@ -131,43 +134,17 @@ export type ResolvedPiOptions = PiOptions & {
 	registry: HarnessOptions["registry"];
 };
 
-/** The internal action a scheduled wake calls. */
-const WAKE_ACTION = "pi.wake";
-
-/**
- * How far ahead the recovery wake is scheduled while Pi work is active. An
- * actor whose process dies during a run resumes within about this long, plus
- * the time the engine takes to find the process gone.
- */
-const RECOVERY_WAKE_MS = 15_000;
-
-interface OpenHarness {
-	harness: Harness;
-	/** Calls `listener` whenever Pi's wake value changes. Returns a function that stops it. */
-	onWakeChange: (listener: () => void) => () => void;
-	/** Resumes Pi's due sleeps, for the scheduled `pi.wake`. */
-	resumeDue: () => void;
-	/** Resolves once the wake for the work a call started is written. */
-	settleWake: () => Promise<void>;
-	/** Arms a recovery wake for a call that can start work. Returns the function that ends the hold. */
-	holdWake: () => Promise<() => void>;
-	stopWake: () => void;
-}
-
 /** Per-actor-generation state, stored on `c.vars` under `PI_RUNTIME`. */
 export interface PiRuntime {
-	/** The open harness, or the open in progress. */
-	harness?: Promise<OpenHarness>;
+	readonly options: ResolvedPiOptions;
+	/** Where Pi Durable stands in this generation. Only `dispatch` changes it. */
+	host: HostState;
+	/** Resolves at the next change of `host`. */
+	changed: PromiseWithResolvers<void>;
 	sandbox?: Promise<ConnectedSandbox>;
-	/** Pi Durable is open until the actor starts to sleep or is destroyed. */
-	status: PiStatus;
-	/** The open harness that every context's `c.pi` reads. */
-	pi?: Harness;
-	/** Why the last open failed. Reading `c.pi` throws it until an open succeeds. */
-	piError?: unknown;
 	/**
 	 * The `onWake` context. Background work (keep-awake, scheduled wakes, the
-	 * sandbox, reopening) uses it, because an action's context is cancelled
+	 * sandbox, opening) uses it, because an action's context is cancelled
 	 * with the action.
 	 */
 	actor?: PiContext;
@@ -184,8 +161,14 @@ export interface PiRuntime {
 
 export const PI_RUNTIME: unique symbol = Symbol.for("@rivet-dev/pi/runtime");
 
-export function createPiRuntime(): PiRuntime {
-	return { status: "open", watches: createConnectionWatches(), calls: 0 };
+export function createPiRuntime(options: ResolvedPiOptions): PiRuntime {
+	return {
+		options,
+		host: { kind: "idle" },
+		changed: Promise.withResolvers(),
+		watches: createConnectionWatches(),
+		calls: 0,
+	};
 }
 
 export function piRuntime(c: PiContext): PiRuntime {
@@ -201,42 +184,132 @@ export function piRuntime(c: PiContext): PiRuntime {
 }
 
 /**
- * Opens the harness on wake without resuming interrupted work, so the app's
- * `onWake` runs first. The caller calls `harness.resume()` after it. The wake
- * context becomes the context of all background work.
+ * Applies `event` to the host state, then does what the transition asks.
+ * Resolves once a close it asks for is done; an open runs on its own and
+ * reports back as `opened` or `openFailed`.
  */
-export async function openOnWake(
-	c: PiContext,
-	options: ResolvedPiOptions,
-): Promise<Harness> {
-	piRuntime(c).actor = c;
-	return ensureHarness(c, options, { resume: false });
+function dispatch(runtime: PiRuntime, event: HostEvent): Promise<void> {
+	const { state, act } = step(runtime.host, event);
+	runtime.host = state;
+	const changed = runtime.changed;
+	runtime.changed = Promise.withResolvers();
+	changed.resolve();
+	switch (act.kind) {
+		case "none":
+			return Promise.resolve();
+		case "open":
+			void openInto(runtime, act.resume, act.after);
+			return Promise.resolve();
+		case "close":
+			return closeOpenHarness(act.open, runtime.watches, act.reason);
+	}
 }
 
-/** Returns the actor's Pi Durable harness, opening it from SQLite on first use. */
-async function ensureHarness(
-	c: PiContext,
-	options: ResolvedPiOptions,
-	open: { resume: boolean } = { resume: true },
-): Promise<Harness> {
-	const runtime = piRuntime(c);
-	// Callers check the status first, so a closed generation never reopens Pi Durable.
-	if (runtime.status !== "open") {
-		throw new Error(
-			`pi durable cannot open after it closed (${runtime.status})`,
-		);
+/** Resumes `open` only if it is still the active harness (not draining or closed). */
+function resumeIfOpen(runtime: PiRuntime, open: OpenHarness): Promise<void> {
+	return runtime.host.kind === "open" && runtime.host.open === open
+		? open.wake.resume()
+		: Promise.resolve();
+}
+
+/** Waits until no open is in progress. */
+async function settled(runtime: PiRuntime): Promise<void> {
+	while (runtime.host.kind === "opening") await runtime.changed.promise;
+}
+
+/** Opens a harness and reports back as `opened` or `openFailed`. Never rejects. */
+async function openInto(
+	runtime: PiRuntime,
+	resume: boolean,
+	after: OpenHarness | undefined,
+): Promise<void> {
+	let event: HostEvent;
+	try {
+		const c = backgroundContext(runtime);
+		if (after) {
+			await closeOpenHarness(after, runtime.watches, "discard").catch(
+				(error: unknown) =>
+					c.log.warn({
+						msg: "pi durable could not close a failed harness",
+						error,
+					}),
+			);
+		}
+		event = { kind: "opened", open: await openHarness(c, runtime) };
+	} catch (error) {
+		event = { kind: "openFailed", error: toClientError(error) };
 	}
-	runtime.harness ??= openHarness(
-		runtime.actor ?? c,
-		runtime,
-		options,
-		open,
-	).catch((error: unknown) => {
-		runtime.harness = undefined;
-		runtime.piError = toClientError(error);
-		throw runtime.piError;
-	});
-	return (await runtime.harness).harness;
+	try {
+		await dispatch(runtime, event);
+		if (resume && event.kind === "opened") {
+			await resumeIfOpen(runtime, event.open);
+		}
+	} catch (error) {
+		runtime.actor?.log.error({
+			msg: "pi durable could not finish opening",
+			error,
+		});
+	}
+}
+
+function backgroundContext(runtime: PiRuntime): PiContext {
+	if (!runtime.actor) {
+		throw new Error("pi() opened Pi Durable before the actor's onWake ran");
+	}
+	return runtime.actor;
+}
+
+/**
+ * Returns this generation's open harness, opening it when none is. An open
+ * this call started or waited for that fails throws its error; a closed
+ * generation throws why it closed.
+ */
+async function admit(
+	runtime: PiRuntime,
+	{ resume }: { resume: boolean },
+): Promise<OpenHarness> {
+	let waited = false;
+	for (;;) {
+		const host = runtime.host;
+		switch (host.kind) {
+			case "open":
+			case "draining":
+				return host.open;
+			case "closed":
+				throw piClosed(host.reason);
+			case "failed":
+				if (waited) throw host.error;
+				await dispatch(runtime, { kind: "open", resume });
+				break;
+			case "idle":
+				await dispatch(runtime, { kind: "open", resume });
+				break;
+			case "opening":
+				waited = true;
+				await runtime.changed.promise;
+				break;
+		}
+	}
+}
+
+/**
+ * Opens the harness on wake without resuming interrupted work, so the app's
+ * `onWake` runs first. The caller calls `resumeOnWake` after it. The wake
+ * context becomes the context of all background work.
+ */
+export async function openOnWake(c: PiContext): Promise<OpenHarness> {
+	const runtime = piRuntime(c);
+	runtime.actor = c;
+	exposePi(c);
+	return admit(runtime, { resume: false });
+}
+
+/** Resumes the work `openOnWake` left, once its wake is armed. */
+export async function resumeOnWake(
+	c: PiContext,
+	open: OpenHarness,
+): Promise<void> {
+	await resumeIfOpen(piRuntime(c), open);
 }
 
 /**
@@ -249,18 +322,16 @@ async function ensureHarness(
  */
 export async function withHarness<T>(
 	c: PiContext,
-	options: ResolvedPiOptions,
 	run: (harness: Harness, context: Context, waiting: Waiting) => Promise<T>,
 	{ startsWork = false }: { startsWork?: boolean } = {},
 ): Promise<T> {
 	const runtime = piRuntime(c);
-	if (runtime.status !== "open") throw piClosed(runtime.status);
-	const harness = await ensureHarness(c, options);
+	const open = await admit(runtime, { resume: true });
 	const release = countCall(runtime);
-	const unhold = startsWork ? await holdWake(runtime) : () => {};
+	const unhold = startsWork ? await open.wake.hold() : () => {};
 	try {
 		const context = withCallerSpan(c.actorId, BACKGROUND_CONTEXT);
-		const result = await run(harness, context, (wait) => {
+		const result = await run(open.harness, context, (wait) => {
 			unhold();
 			release();
 			return wait();
@@ -269,7 +340,7 @@ export async function withHarness<T>(
 		await settleWake(runtime);
 		return result;
 	} catch (error) {
-		await recoverHarness(runtime.actor ?? c, runtime, options);
+		await recoverHarness(runtime);
 		throw toClientError(error);
 	} finally {
 		unhold();
@@ -282,19 +353,8 @@ export async function withHarness<T>(
  * right after the reply still resumes that work.
  */
 async function settleWake(runtime: PiRuntime): Promise<void> {
-	const open = await runtime.harness?.catch(() => undefined);
-	await open?.settleWake();
-}
-
-/**
- * Arms a recovery wake before a call that can start work, as Pi Durable's
- * host contract asks. RivetKit resolves `c.schedule.at` before the alarm
- * reaches the control plane, so a wake armed only after the call can be lost
- * with the process. Armed first, it has the call's whole duration to arrive.
- */
-async function holdWake(runtime: PiRuntime): Promise<() => void> {
-	const open = await runtime.harness?.catch(() => undefined);
-	return open ? open.holdWake() : () => {};
+	const host = runtime.host;
+	if (host.kind === "open") await host.open.wake.sync();
 }
 
 /**
@@ -325,18 +385,22 @@ function countCall(runtime: PiRuntime): () => void {
  */
 export async function withPiAccess<T>(
 	c: PiContext,
-	options: ResolvedPiOptions,
 	body: () => T | Promise<T>,
 	{ opensHarness = true }: { opensHarness?: boolean } = {},
 ): Promise<T> {
 	const runtime = piRuntime(c);
 	exposePi(c);
+	const host = runtime.host;
 	// Hooks such as onDisconnect still run after Pi Durable closed; only using c.pi fails.
-	if (runtime.status !== "open" || (!opensHarness && !runtime.harness)) {
+	if (
+		host.kind === "closed" ||
+		(!opensHarness && (host.kind === "idle" || host.kind === "failed"))
+	) {
 		return body();
 	}
+	let open: OpenHarness;
 	try {
-		await ensureHarness(c, options);
+		open = await admit(runtime, { resume: true });
 	} catch (error) {
 		c.log.warn({
 			msg: "pi durable could not open; reading c.pi throws this error",
@@ -345,15 +409,16 @@ export async function withPiAccess<T>(
 		return body();
 	}
 	const release = countCall(runtime);
-	// The body may start work through `c.pi`, such as a signal.
-	const unhold = await holdWake(runtime);
+	// The body may start work through `c.pi`, such as a signal. A shutdown hook
+	// runs as the actor stops, when nothing arms a wake anymore.
+	const unhold = opensHarness ? await open.wake.hold() : () => {};
 	try {
 		const result = await body();
 		unhold();
-		await settleWake(runtime);
+		if (opensHarness) await settleWake(runtime);
 		return result;
 	} catch (error) {
-		await recoverHarness(runtime.actor ?? c, runtime, options);
+		await recoverHarness(runtime);
 		throw toClientError(error);
 	} finally {
 		unhold();
@@ -368,20 +433,23 @@ function harnessNotOpen() {
 }
 
 /** What a call gets once Pi Durable is closed for this generation. */
-function piClosed(status: Exclude<PiStatus, "open">) {
+function piClosed(reason: PiClosedReason) {
 	return new UserError(
-		status === "sleeping"
+		reason === "sleeping"
 			? "Pi Durable is closed because the actor is going to sleep."
 			: "Pi Durable is closed because the actor was destroyed.",
 	);
 }
 
+/**
+ * Opens a harness and finishes every open step, or closes it again: a
+ * harness that did not finish opening never stays open beside the next one.
+ */
 async function openHarness(
 	c: PiContext,
 	runtime: PiRuntime,
-	options: ResolvedPiOptions,
-	open: { resume: boolean } = { resume: true },
 ): Promise<OpenHarness> {
+	const options = runtime.options;
 	const storage = await SqliteStorage.open(
 		actorSqlite(c.db, (body) =>
 			// An older RivetKit has no such call, so it traces Pi's storage.
@@ -390,7 +458,6 @@ async function openHarness(
 				: body(),
 		),
 	);
-	const now = options.now ?? Date.now;
 	const { registry, settings } = options.onAnswer
 		? // `c.pi` is set once the harness opens, before any answer.
 			withAnswerHook(
@@ -407,55 +474,60 @@ async function openHarness(
 				},
 			)
 		: options;
-	const wake = wakeActor(c, now);
-	const harness = await Harness.open(
-		storage,
-		{
-			models: options.models ?? (await createModels(c, options)),
-			registry,
-			settings,
-			env:
-				options.env ??
-				(options.sandbox
-					? sandboxEnvBuilder(c, runtime, options.sandbox)
-					: (target) =>
-							databaseEnv(c.db, {
-								id: `pi-files:${c.actorId}`,
-								cwd: target.cwd,
-							})),
-			conversationCreated: startingAgent(options),
-			now: options.now,
-			onWake: wake.onWake,
-			telemetry: createPiTelemetry(c.actorId),
-			onReport: (report) => {
-				// A failed storage call closes the Session. Background work reports it
-				// here, with no action to catch it.
-				if (report.kind === "storage_failed") {
-					queueMicrotask(() => void recoverHarness(c, runtime, options));
-				}
-				options.onReport?.(report);
+	const wake = new WakeSlot(c, options.now ?? Date.now);
+	let harness: Harness;
+	try {
+		harness = await Harness.open(
+			storage,
+			{
+				models: options.models ?? (await createModels(c, options)),
+				registry,
+				settings,
+				env:
+					options.env ??
+					(options.sandbox
+						? sandboxEnvBuilder(c, runtime, options.sandbox)
+						: (target) =>
+								databaseEnv(c.db, {
+									id: `pi-files:${c.actorId}`,
+									cwd: target.cwd,
+								})),
+				conversationCreated: startingAgent(options),
+				now: options.now,
+				onWake: wake.onWake,
+				telemetry: createPiTelemetry(c.actorId),
+				onReport: (report) => {
+					// A failed storage call closes the Session. Background work reports it
+					// here, with no action to catch it.
+					if (report.kind === "storage_failed") {
+						queueMicrotask(() => void recoverHarness(runtime));
+					}
+					options.onReport?.(report);
+				},
 			},
-		},
-		// Pi derives the context of every task, tool, and hook from this one, so
-		// the app's `tools` and `hooks` read the actor's context from it.
-		withContextValue(PI_ACTOR_CONTEXT, c, BACKGROUND_CONTEXT),
-	);
-	runtime.pi = harness;
-	runtime.piError = undefined;
-	// Tools, hooks, and `onAnswer` get this context.
-	exposePi(c);
+			// Pi derives the context of every task, tool, and hook from this one, so
+			// the app's `tools` and `hooks` read the actor's context from it.
+			withContextValue(PI_ACTOR_CONTEXT, c, BACKGROUND_CONTEXT),
+		);
+	} catch (error) {
+		await wake.close("discard");
+		throw error;
+	}
+	const open: OpenHarness = { harness, wake };
 	wake.attach(harness);
-	reportBlockedTasks(c, await harness.inspect(BACKGROUND_CONTEXT));
-	if (open.resume) harness.resume();
-	await reattachWatches(c, runtime.watches, harness, documentsByKind(options));
-	return {
-		harness,
-		onWakeChange: wake.subscribe,
-		resumeDue: wake.resumeDue,
-		settleWake: wake.settle,
-		holdWake: wake.hold,
-		stopWake: wake.stop,
-	};
+	try {
+		reportBlockedTasks(c, await harness.inspect(BACKGROUND_CONTEXT));
+		await reattachWatches(
+			c,
+			runtime.watches,
+			harness,
+			documentsByKind(options),
+		);
+	} catch (error) {
+		await closeOpenHarness(open, runtime.watches, "discard").catch(() => {});
+		throw error;
+	}
+	return open;
 }
 
 /** App documents by `kind`, for clients that name a document. */
@@ -467,66 +539,33 @@ export function documentsByKind(
 	);
 }
 
-/** Pi Durable refuses every call once a commit failed after storage admitted it. */
-function isUsable(harness: Harness): boolean {
-	try {
-		harness.subscribeClose(() => {})();
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-/** Closes and reopens a harness that Pi Durable refuses to use. The reopened harness resumes from storage. */
-async function recoverHarness(
-	c: PiContext,
-	runtime: PiRuntime,
-	options: ResolvedPiOptions,
-): Promise<void> {
-	const current = runtime.harness;
-	if (!current || runtime.status !== "open") return;
-	let open: OpenHarness;
-	try {
-		open = await current;
-	} catch {
-		return;
-	}
-	if (
-		runtime.harness !== current ||
-		runtime.status !== "open" ||
-		isUsable(open.harness)
-	)
-		return;
-
-	c.log.warn({
-		msg: "pi durable stopped after a failed commit, reopening it from storage",
-	});
-	const reopened = (async () => {
-		await closeOpenHarness(open, runtime.watches);
-		return openHarness(c, runtime, options);
-	})().catch((error: unknown) => {
-		if (runtime.harness === reopened) {
-			runtime.harness = undefined;
-			runtime.pi = undefined;
-			runtime.piError = toClientError(error);
-		}
-		c.log.error({
-			msg: "pi durable could not reopen after a failed commit",
-			error,
+/**
+ * Pi Durable refuses a harness after a failed commit. The host closes it and
+ * reopens from storage, and this waits for that, so the next call works.
+ */
+async function recoverHarness(runtime: PiRuntime): Promise<void> {
+	const host = runtime.host;
+	if (host.kind === "open" && !isUsable(host.open.harness)) {
+		backgroundContext(runtime).log.warn({
+			msg: "pi durable stopped after a failed commit, reopening it from storage",
 		});
-		throw toClientError(error);
-	});
-	runtime.harness = reopened;
-	await reopened.catch(() => {});
+		await dispatch(runtime, { kind: "ended", open: host.open });
+	}
+	await settled(runtime);
 }
 
 async function closeOpenHarness(
 	open: OpenHarness,
 	watches: ConnectionWatches,
+	reason: CloseReason,
 ): Promise<void> {
-	open.stopWake();
-	await stopAllWatches(watches);
-	await open.harness.close(BACKGROUND_CONTEXT);
+	const closed = await open.wake.close(reason);
+	try {
+		await stopAllWatches(watches);
+		await open.harness.close(BACKGROUND_CONTEXT);
+	} finally {
+		await closed();
+	}
 }
 
 async function createModels(
@@ -617,205 +656,12 @@ function reportBlockedTasks(c: PiContext, inspection: HarnessInspection): void {
 }
 
 /**
- * Keeps the actor awake while Pi Durable can run work, and keeps one `pi.wake`
- * scheduled, as Pi Durable's host contract asks (`HarnessOptions.onWake`). Pi
- * calls `onWake` after open and whenever `harness.wake()` changes: `active`
- * while some task can run now or is running, and `at`, the earliest sleep.
- *
- * The wake is at the earliest sleep, and while work is active no later than
- * `RECOVERY_WAKE_MS` ahead. Keep-awake only lasts while the process does, so
- * that recovery wake is what resumes work a crash cut off. While work runs,
- * the wake fires on the live actor and `resumeDue` arms the next one. A stop
- * keeps the wake, so a sleep that cut work off resumes it too.
- *
- * Pi runs a sleep only once its time has passed, and reports a wake only when
- * the value changes. So a wake that fires early, even by a millisecond,
- * re-reads the value and schedules again.
- *
- * A call that can start work holds the wake as if work were active, from
- * before it runs until it returns, so the recovery wake is already armed when
- * its work starts. An idle actor pays one arm and one clear per such call.
- */
-function wakeActor(
-	c: PiContext,
-	now: () => number,
-): {
-	onWake: (wake: Wake) => void;
-	attach: (harness: Harness) => void;
-	subscribe: (listener: () => void) => () => void;
-	resumeDue: () => void;
-	settle: () => Promise<void>;
-	hold: () => Promise<() => void>;
-	stop: () => void;
-} {
-	const listeners = new Set<() => void>();
-	let harness: Harness | undefined;
-	let latest: Wake = { active: false };
-	let release: (() => void) | undefined;
-	/** The one `pi.wake` this generation keeps. `id` resolves once it is written, or to `undefined` if it failed. */
-	let armed: { at: number; id: Promise<string | undefined> } | undefined;
-	/** When a schedule write last failed. Until `RECOVERY_WAKE_MS` later, a timer stands in for the wake. */
-	let failedAt: number | undefined;
-	let timer: { at: number; handle: ReturnType<typeof setTimeout> } | undefined;
-	let stopped = false;
-	/** Calls between `hold` and its release. */
-	let holds = 0;
-
-	const stayAwake = () => {
-		if (release) return;
-		const { promise, resolve } = Promise.withResolvers<void>();
-		release = resolve;
-		void c.keepAwake(promise);
-	};
-	const letGo = () => {
-		release?.();
-		release = undefined;
-	};
-	const clearTimer = () => {
-		if (timer) clearTimeout(timer.handle);
-		timer = undefined;
-	};
-	const armTimer = (at: number) => {
-		if (timer?.at === at) return;
-		clearTimer();
-		// setTimeout fires at once past 2^31 - 1 ms, so a far sleep re-arms from here.
-		const delay = Math.min(Math.max(0, at - now()), 2 ** 31 - 1);
-		timer = { at, handle: setTimeout(resumeDue, delay) };
-	};
-	/** Replaces the kept wake. The new one is written before the old one is cancelled, so work never goes without one. */
-	const rearm = (at: number | undefined) => {
-		const previous = armed?.id;
-		const next =
-			at === undefined
-				? undefined
-				: c.schedule.at(at, WAKE_ACTION).then(
-						(id) => {
-							failedAt = undefined;
-							return id;
-						},
-						(error: unknown) => {
-							c.log.warn({
-								msg: "pi durable could not schedule its wake, so the actor stays awake and a timer resumes its work",
-								error,
-							});
-							failedAt = Date.now();
-							if (armed?.id === next) armed = undefined;
-							apply();
-							return undefined;
-						},
-					);
-		armed = next && at !== undefined ? { at, id: next } : undefined;
-		void (async () => {
-			await next;
-			const old = await previous;
-			if (old !== undefined) await c.schedule.cancel(old).catch(() => false);
-		})();
-	};
-	const apply = () => {
-		if (stopped) return;
-		const { active, at } = latest;
-		const busy = active || holds > 0;
-		const heartbeat = busy ? Date.now() + RECOVERY_WAKE_MS : undefined;
-		const target =
-			heartbeat === undefined || at === undefined
-				? (heartbeat ?? at)
-				: Math.min(heartbeat, at);
-		if (active) stayAwake();
-		if (target === undefined) {
-			clearTimer();
-			if (armed) rearm(undefined);
-			return letGo();
-		}
-		if (failedAt !== undefined && Date.now() - failedAt < RECOVERY_WAKE_MS) {
-			stayAwake();
-			if (at !== undefined) armTimer(at);
-			return;
-		}
-		clearTimer();
-		// While work runs, an earlier wake still ahead is enough: it fires, and `resumeDue` arms the next one.
-		const kept = busy
-			? armed && armed.at <= target && armed.at > Date.now()
-			: armed?.at === target;
-		if (!kept) rearm(target);
-		if (busy) return;
-		// The actor may sleep only once its wake is written.
-		stayAwake();
-		const written = armed;
-		void written?.id.then((id) => {
-			if (id !== undefined && armed === written && !latest.active && !stopped)
-				letGo();
-		});
-	};
-	const resumeDue = () => {
-		if (stopped || !harness) return;
-		clearTimer();
-		// RivetKit removes a wake before it runs it, so one that came due is gone.
-		if (armed && armed.at <= Date.now()) armed = undefined;
-		harness.resume();
-		latest = harness.wake();
-		apply();
-	};
-	const stop = () => {
-		stopped = true;
-		clearTimer();
-		// The wake stays, so work a stop cut off resumes.
-		letGo();
-	};
-	// Keep-awake only blocks idle sleep. Once shutdown starts it would only delay it.
-	// A reopen during a drain gets a signal that is already aborted.
-	if (c.abortSignal.aborted) stop();
-	else c.abortSignal.addEventListener("abort", stop, { once: true });
-	return {
-		onWake: (wake) => {
-			latest = wake;
-			apply();
-			for (const listener of listeners) listener();
-		},
-		attach: (opened) => {
-			harness = opened;
-		},
-		subscribe: (listener) => {
-			listeners.add(listener);
-			return () => listeners.delete(listener);
-		},
-		resumeDue,
-		settle: async () => {
-			// Pi reports a change in a microtask after its commit, so read the value now.
-			if (stopped || !harness || !isUsable(harness)) return;
-			latest = harness.wake();
-			apply();
-			await armed?.id;
-		},
-		hold: async () => {
-			if (stopped || !harness) return () => {};
-			holds += 1;
-			apply();
-			await armed?.id;
-			let held = true;
-			return () => {
-				if (!held) return;
-				held = false;
-				holds -= 1;
-			};
-		},
-		stop: () => {
-			c.abortSignal.removeEventListener("abort", stop);
-			stop();
-			// Closing with nothing left to wake for, such as after a drain, needs no wake.
-			// A failed harness refuses `wake()`; its wake stays, and the reopen arms a new one.
-			if (!harness || !isUsable(harness)) return;
-			const { active, at } = harness.wake();
-			if (!active && at === undefined && armed) rearm(undefined);
-		},
-	};
-}
-
-/**
  * Waits until no run is active and no admitted call is using the harness, or
  * until `drainUntil` passes. Idle sleep has no live work, so it waits only for
  * a call that arrived as the sleep started. The deadline ends before
  * RivetKit's, so closing still fits in the grace period. Pi's records are
- * already stored, and the next wake resumes the work.
+ * already stored, and the next wake resumes the work. A harness that fails
+ * meanwhile has nothing left to drain.
  */
 async function drain(
 	c: PiContext,
@@ -823,14 +669,15 @@ async function drain(
 	open: OpenHarness,
 	drainUntil: number,
 ): Promise<void> {
+	if (!isUsable(open.harness)) return;
 	let changed = () => {};
 	let timedOut = false;
 	const commits = open.harness.observeCommits({
 		advance: () => changed(),
-		end: () => {},
+		end: () => changed(),
 	});
 	// Pi can settle its wake value after the last commit, so its change counts too.
-	const unsubscribeWake = open.onWakeChange(() => changed());
+	const unsubscribeWake = open.wake.onChange(() => changed());
 	runtime.callEnded = () => changed();
 	const timer = setTimeout(
 		() => {
@@ -845,6 +692,7 @@ async function drain(
 			const next = new Promise<void>((resolve) => {
 				changed = resolve;
 			});
+			if (!isUsable(open.harness)) return;
 			if (runtime.calls === 0 && !open.harness.wake().active) return;
 			await next;
 		}
@@ -865,28 +713,21 @@ async function drain(
  * running, and the next open resumes them. Then suspends the sandbox on
  * sleep, or destroys it on destroy.
  */
-export async function closeHarness(
-	c: PiContext,
-	options: ResolvedPiOptions,
-	stop: PiStop,
-): Promise<void> {
+export async function closeHarness(c: PiContext, stop: PiStop): Promise<void> {
 	const runtime = piRuntime(c);
+	const options = runtime.options;
 	const errors: unknown[] = [];
-	let open: OpenHarness | undefined;
-	try {
-		open = await runtime.harness;
-	} catch {}
-	// Destroy has no next generation to resume in, so it stops running work at once.
-	if (open && stop.reason === "sleep") {
-		await drain(c, runtime, open, stop.drainUntil).catch((error: unknown) =>
-			errors.push(error),
+	// An open in progress finishes first, so the stop closes what it opened.
+	await settled(runtime);
+	await dispatch(runtime, { kind: "stop", stop }).catch((error: unknown) =>
+		errors.push(error),
+	);
+	const host = runtime.host;
+	if (host.kind === "draining" && stop.reason === "sleep") {
+		await drain(c, runtime, host.open, stop.drainUntil).catch(
+			(error: unknown) => errors.push(error),
 		);
-	}
-	runtime.status = stop.reason === "sleep" ? "sleeping" : "destroyed";
-	runtime.harness = undefined;
-	runtime.pi = undefined;
-	if (open) {
-		await closeOpenHarness(open, runtime.watches).catch((error: unknown) =>
+		await dispatch(runtime, { kind: "drained" }).catch((error: unknown) =>
 			errors.push(error),
 		);
 	}
@@ -903,9 +744,21 @@ export async function closeHarness(
 		throw new AggregateError(errors, "pi durable shutdown failed");
 }
 
-/** Resumes Pi's due sleeps when the scheduled `pi.wake` fires. Call it once the harness is open. */
+/**
+ * Resumes Pi's due sleeps when the scheduled `pi.wake` fires. It never fails
+ * on a draining or closed generation: the close leaves the wake the stored
+ * work needs (`WakeSlot.close`), so there is nothing to do.
+ */
 export async function resumeDueSleeps(c: PiContext): Promise<void> {
-	(await piRuntime(c).harness)?.resumeDue();
+	const runtime = piRuntime(c);
+	if (runtime.host.kind === "draining" || runtime.host.kind === "closed")
+		return;
+	await withHarness(c, async () => {
+		const host = runtime.host;
+		if (host.kind === "open") {
+			await host.open.wake.resume();
+		}
+	});
 }
 
 /** What a shutdown hook gets from `c.pi` once the actor has started to stop. */
@@ -913,11 +766,17 @@ export function piStopping() {
 	return new UserError("Pi Durable is closed because the actor is stopping.");
 }
 
+/** Whether this generation's Pi Durable has closed. */
+export function piClosedFor(c: PiContext): boolean {
+	return piRuntime(c).host.kind === "closed";
+}
+
 /**
  * Gives `c` a `pi` that reads this generation's open harness, so every hook,
  * tool, and action sees the same one, also after a reopen. It never opens Pi
  * Durable. Reading it throws why there is none: `unavailable`, a closed
- * generation, or the error that kept Pi Durable from opening.
+ * generation, the error that kept Pi Durable from opening, or an open still
+ * in progress.
  */
 export function exposePi(c: PiContext, unavailable?: unknown): void {
 	const runtime = (
@@ -926,9 +785,19 @@ export function exposePi(c: PiContext, unavailable?: unknown): void {
 	Object.defineProperty(c, "pi", {
 		get: () => {
 			if (unavailable !== undefined) throw unavailable;
-			if (runtime && runtime.status !== "open") throw piClosed(runtime.status);
-			if (runtime?.pi) return runtime.pi;
-			throw runtime?.piError ?? harnessNotOpen();
+			const host = runtime?.host ?? { kind: "idle" };
+			switch (host.kind) {
+				case "open":
+				case "draining":
+					return host.open.harness;
+				case "closed":
+					throw piClosed(host.reason);
+				case "failed":
+					throw host.error;
+				case "idle":
+				case "opening":
+					throw harnessNotOpen();
+			}
 		},
 		configurable: true,
 	});
