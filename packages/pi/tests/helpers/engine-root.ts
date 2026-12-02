@@ -7,5 +7,12 @@ export default function setup(): () => void {
 	const root = mkdtempSync(join(tmpdir(), "rivet-pi-test-"));
 	// Test files run in child processes, which inherit this.
 	process.env.RIVET_PI_TEST_ROOT = root;
-	return () => rmSync(root, { recursive: true, force: true });
+	// An engine that is still exiting can write into its data directory during the removal (ENOTEMPTY), so it retries.
+	return () =>
+		rmSync(root, {
+			recursive: true,
+			force: true,
+			maxRetries: 5,
+			retryDelay: 200,
+		});
 }
