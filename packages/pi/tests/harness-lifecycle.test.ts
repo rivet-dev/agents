@@ -42,10 +42,27 @@ const FAIL_POISON = `CREATE TRIGGER IF NOT EXISTS test_fail_poison BEFORE INSERT
 	WHEN NEW.kind = '"app.poison"' BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END`;
 
 const mock = createMockModel();
+mock.reply("say hello", fauxAssistantMessage("Hi there!"));
 mock.reply(
 	"run the step",
 	toolCall("step", {}),
 	fauxAssistantMessage("step finished"),
+);
+mock.reply(
+	"poison with slow tool",
+	fauxAssistantMessage(
+		[
+			{
+				type: "toolCall",
+				id: "call-poison",
+				name: "poison_step",
+				arguments: {},
+			},
+			{ type: "toolCall", id: "call-slow", name: "slow_step", arguments: {} },
+		],
+		{ stopReason: "toolUse" },
+	),
+	fauxAssistantMessage("both recovered"),
 );
 mock.reply(
 	"flaky",
@@ -308,6 +325,129 @@ const earlySleepAtShutdown = pi({
 	},
 });
 
+let promptTailLineHeld = Promise.withResolvers<void>();
+let promptTailReleaseLine = Promise.withResolvers<void>();
+let promptTailPromptConnected: PromiseWithResolvers<void> | undefined;
+let promptTailSleepStarted = Promise.withResolvers<void>();
+
+const promptTailSleep = pi({
+	...models,
+	registry: createRegistry(),
+	options: { sleepGracePeriod: 10_000 },
+	onConnect: () => {
+		promptTailPromptConnected?.resolve();
+	},
+	onSleep: (c) => {
+		promptTailSleepStarted.resolve();
+		sleeps.record(c);
+	},
+	actions: {
+		holdLine: async (c) => {
+			await c.pi.commit(async () => {
+				promptTailLineHeld.resolve();
+				await promptTailReleaseLine.promise;
+			}, BACKGROUND_CONTEXT);
+		},
+		nap: (c) => {
+			c.sleep();
+		},
+	},
+});
+
+const appClose = pi({
+	...models,
+	registry: createRegistry(),
+	actions: {
+		closeHarness: async (c) => {
+			await c.pi.close(BACKGROUND_CONTEXT);
+		},
+		closeAndReadPi: async (c) => {
+			const closing = c.pi.close(BACKGROUND_CONTEXT);
+			try {
+				return Boolean(c.pi);
+			} finally {
+				await closing;
+			}
+		},
+	},
+});
+
+let poisonStepRuns = 0;
+let slowStepRuns = 0;
+let slowStepAborted = Promise.withResolvers<void>();
+let releaseSlowStep = Promise.withResolvers<void>();
+const reopenReports: string[] = [];
+
+const reopenAfterClosed = pi({
+	...models,
+	registry: createRegistry(),
+	documents: [Poison],
+	onReport: (report) => {
+		reopenReports.push(report.kind);
+	},
+	tools: {
+		poison_step: {
+			description: "Triggers a storage failure on its first run",
+			parameters: obj({}),
+			replay: "safe",
+			async execute(_c, _args, api, context) {
+				poisonStepRuns += 1;
+				if (poisonStepRuns === 1) {
+					await api.commit(async (tx) => {
+						(await tx.doc(Poison, api.conversationId)).value = "x";
+					}, context);
+				}
+				return { output: [{ type: "text", text: "poison done" }] };
+			},
+		},
+		slow_step: {
+			description: "Holds the old harness close open until released",
+			parameters: obj({}),
+			replay: "safe",
+			async execute(_c, _args, _api, context) {
+				slowStepRuns += 1;
+				if (slowStepRuns === 1) {
+					await aborted(context.abortSignal);
+					slowStepAborted.resolve();
+					await releaseSlowStep.promise;
+					context.abortSignal?.throwIfAborted();
+				}
+				return { output: [{ type: "text", text: "slow done" }] };
+			},
+		},
+	},
+	actions: {
+		failCommitsOfPoison: async (c) => {
+			await c.db.execute(FAIL_POISON);
+		},
+	},
+});
+
+const parkedAnswers: (string | undefined)[] = [];
+
+const parkedPromptSleep = pi({
+	...models,
+	registry: createRegistry(),
+	settings: {
+		retry: {
+			enabled: true,
+			maxRetries: 1,
+			baseDelayMs: 4_000,
+			maxAgentDelayMs: 4_000,
+		},
+	},
+	options: { sleepGracePeriod: 2_000 },
+	onSleep: sleeps.record,
+	onAnswer: (_c, answer) => {
+		parkedAnswers.push(answer.text);
+	},
+	actions: {
+		nap: (c) => {
+			c.sleep();
+		},
+	},
+});
+
 const registry = setup({
 	use: {
 		partialOpen,
@@ -315,6 +455,10 @@ const registry = setup({
 		drainFailure,
 		workOnSleep,
 		earlySleepAtShutdown,
+		promptTailSleep,
+		appClose,
+		reopenAfterClosed,
+		parkedPromptSleep,
 	},
 });
 
@@ -451,4 +595,141 @@ test("a sleep with both active work and an earlier Pi sleep wakes on the earlier
 		(earlySleepAnswers[0]?.at ?? Number.POSITIVE_INFINITY) -
 			(earlySleepStartedAt ?? 0),
 	).toBeLessThan(10_000);
+}, 60_000);
+
+test("a client gets prompt's answer even when the actor starts sleeping while the run is finishing", async (c) => {
+	promptTailLineHeld = Promise.withResolvers();
+	promptTailReleaseLine = Promise.withResolvers();
+	promptTailPromptConnected = undefined;
+	promptTailSleepStarted = Promise.withResolvers();
+
+	const { client } = await setupTest(c, registry);
+	const key = ["prompt-tail-sleep", randomUUID()];
+	const handle = client.promptTailSleep.getOrCreate(key);
+	const requestId = randomUUID();
+	expect(await handle.prompt("say hello", { requestId })).toMatchObject({
+		status: "done",
+		text: "Hi there!",
+	});
+	// Sleep and wake into a fresh harness so the submission is read from storage rather than memory.
+	await handle.nap();
+	await sleeps.waitFor(key, 1);
+	promptTailSleepStarted = Promise.withResolvers();
+
+	const holding = handle.holdLine();
+	await promptTailLineHeld.promise;
+	promptTailPromptConnected = Promise.withResolvers();
+	const prompted = handle.prompt("say hello", { requestId });
+	await promptTailPromptConnected.promise;
+	await handle.nap();
+	await promptTailSleepStarted.promise;
+	promptTailReleaseLine.resolve();
+	await holding;
+
+	expect(await prompted).toMatchObject({
+		status: "done",
+		text: "Hi there!",
+	});
+	await sleeps.waitFor(key, 2);
+}, 60_000);
+
+test("an app action calling c.pi.close() reopens the harness from storage and the next action succeeds", async (c) => {
+	const { client } = await setupTest(c, registry);
+	const handle = client.appClose.getOrCreate(["app-close", randomUUID()]);
+	const root = await handle.harness.root();
+	expect(await handle.prompt("say hello")).toMatchObject({
+		status: "done",
+		text: "Hi there!",
+	});
+
+	await handle.closeHarness();
+
+	expect(await handle.prompt("say hello")).toMatchObject({
+		status: "done",
+		text: "Hi there!",
+	});
+	const { messages } = await handle.conversation.context(root.id);
+	expect(messages.filter((m) => m.role === "assistant")).toHaveLength(2);
+}, 60_000);
+
+test("reading c.pi while the harness is reopening throws that Pi Durable is opening", async (c) => {
+	const { client } = await setupTest(c, registry);
+	const handle = client.appClose.getOrCreate(["read-opening", randomUUID()]);
+	await handle.harness.root();
+
+	await expect(handle.closeAndReadPi()).rejects.toMatchObject({
+		group: "user",
+		message: "Pi Durable is opening; try again.",
+	});
+	expect(await handle.prompt("say hello")).toMatchObject({
+		status: "done",
+		text: "Hi there!",
+	});
+}, 60_000);
+
+test("a failed commit reopens only after the old harness closes and still reports to onReport", async (c) => {
+	poisonStepRuns = 0;
+	slowStepRuns = 0;
+	slowStepAborted = Promise.withResolvers();
+	releaseSlowStep = Promise.withResolvers();
+	reopenReports.length = 0;
+
+	const { client } = await setupTest(c, registry);
+	const handle = client.reopenAfterClosed.getOrCreate([
+		"reopen-after-closed",
+		randomUUID(),
+	]);
+	const root = await handle.harness.root();
+	await handle.failCommitsOfPoison();
+	const submission = await handle.conversation.submit(root.id, {
+		type: "input",
+		content: "poison with slow tool",
+	});
+
+	// poison_step fails the Session; slow_step receives abort and holds the old harness's `closed` open.
+	await slowStepAborted.promise;
+	expect(reopenReports).toContain("storage_failed");
+	// Start a call while the old harness is still closing; it must wait for the reopen instead of failing.
+	const nextRoot = handle.harness.root();
+	expect(poisonStepRuns).toBe(1);
+	expect(slowStepRuns).toBe(1);
+
+	releaseSlowStep.resolve();
+	expect(await nextRoot).toEqual(root);
+	await vi.waitFor(
+		() => {
+			expect(poisonStepRuns).toBe(2);
+			expect(slowStepRuns).toBe(2);
+		},
+		{ timeout: 10_000 },
+	);
+	expect(await handle.submission.wait(submission.id)).toMatchObject({
+		status: "done",
+	});
+}, 60_000);
+
+test("a prompt waiting on a sleeping run rejects when the actor sleeps, and the run finishes after wake", async (c) => {
+	parkedAnswers.length = 0;
+
+	const { client } = await setupTest(c, registry);
+	const key = ["parked-prompt-sleep", randomUUID()];
+	const handle = client.parkedPromptSleep.getOrCreate(key);
+
+	const prompted = handle.prompt("flaky");
+	await vi.waitFor(async () => {
+		const { tasks } = await handle.harness.inspect();
+		expect(tasks.some((task) => task.state.kind === "sleeping")).toBe(true);
+	});
+
+	await handle.nap();
+	await expect(prompted).rejects.toMatchObject({
+		group: "user",
+		message: "Pi Durable is closed because the actor is going to sleep.",
+	});
+
+	await sleeps.waitFor(key, 1);
+	await vi.waitFor(() => expect(parkedAnswers).toEqual(["recovered"]), {
+		timeout: 20_000,
+		interval: 100,
+	});
 }, 60_000);

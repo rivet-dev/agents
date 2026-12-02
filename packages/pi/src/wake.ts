@@ -73,16 +73,6 @@ function plan(
 	return { kind: "write", at: want.at };
 }
 
-/** Pi Durable refuses every call once a commit failed after storage admitted it. */
-export function isUsable(harness: Harness): boolean {
-	try {
-		harness.subscribeClose(() => {})();
-		return true;
-	} catch {
-		return false;
-	}
-}
-
 /**
  * Keeps the actor awake while Pi Durable can run work, and keeps one
  * `pi.wake` scheduled, as Pi Durable's host contract asks
@@ -124,6 +114,8 @@ export class WakeSlot {
 	#holds = 0;
 	/** Set once the actor starts to stop or the harness closes. Nothing is written after it. */
 	#stopped = false;
+	/** Set when the harness's Session begins closing; Pi Durable refuses `wake()` after it. */
+	#ended = false;
 	/** Resolves once the `pi.wake` an earlier harness left is adopted. Writes wait for it. */
 	readonly #adopted: Promise<void>;
 	/** The running write loop. */
@@ -156,10 +148,22 @@ export class WakeSlot {
 		this.#harness = harness;
 	}
 
-	/** Calls `listener` whenever Pi's wake value changes. Returns a function that stops it. */
+	/** Calls `listener` whenever Pi's wake value changes, and once the harness ended. Returns a function that stops it. */
 	onChange(listener: () => void): () => void {
 		this.#listeners.add(listener);
 		return () => this.#listeners.delete(listener);
+	}
+
+	/** Pi's wake value, or `undefined` once the harness ended. */
+	read(): Wake | undefined {
+		return this.#ended ? undefined : this.#harness?.wake();
+	}
+
+	/** The harness's Session closed. Its wake stays, and the next open adopts it. */
+	end(): void {
+		this.#ended = true;
+		this.#stop();
+		for (const listener of this.#listeners) listener();
 	}
 
 	/**
@@ -169,7 +173,7 @@ export class WakeSlot {
 	 */
 	async sync(): Promise<void> {
 		const harness = this.#harness;
-		if (this.#stopped || !harness || !isUsable(harness)) return;
+		if (this.#stopped || !harness) return;
 		this.#latest = harness.wake();
 		this.#apply();
 		await this.#written();
@@ -182,7 +186,7 @@ export class WakeSlot {
 	 */
 	async resume(): Promise<void> {
 		const harness = this.#harness;
-		if (this.#stopped || !harness || !isUsable(harness)) return;
+		if (this.#stopped || !harness) return;
 		this.#clearTimer();
 		// A wake that came due is spent, whether or not RivetKit removed it yet,
 		// so a new one is written for the work it resumes.
@@ -192,7 +196,7 @@ export class WakeSlot {
 		}
 		await this.sync();
 		// A stop that started meanwhile leaves the work to the next generation.
-		if (this.#stopped || !isUsable(harness)) return;
+		if (this.#stopped) return;
 		harness.resume();
 		this.#latest = harness.wake();
 		this.#apply();
@@ -222,7 +226,7 @@ export class WakeSlot {
 	 * Stops the slot for a harness that is about to close, and returns what
 	 * to run once it closed. A sleep leaves exactly the wake the stored work
 	 * needs (`#reconcile`). Otherwise closing with nothing left to wake for
-	 * clears the wake. A failed harness refuses `wake()`; its wake stays, and
+	 * clears the wake. An ended harness refuses `wake()`; its wake stays, and
 	 * the next open adopts it.
 	 *
 	 * Pi reads no `wake()` and reports no `onWake` once its close begins, but
@@ -235,8 +239,8 @@ export class WakeSlot {
 		this.#stop();
 		await this.#writing;
 		const harness = this.#harness;
-		if (!harness || !isUsable(harness)) return async () => {};
-		const wake = harness.wake();
+		const wake = this.read();
+		if (!harness || !wake) return async () => {};
 		if (reason !== "sleep") {
 			await this.#clearIfIdle(wake);
 			return async () => {};
