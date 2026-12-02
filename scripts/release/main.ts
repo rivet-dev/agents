@@ -7,6 +7,7 @@ import { $ } from "execa";
 import * as semver from "semver";
 import { buildJsArtifacts } from "./build-artifacts";
 import { tagDocker } from "./docker";
+import { formatChangedFiles } from "./format";
 import {
 	commitAndPush,
 	configureVcs,
@@ -322,6 +323,7 @@ const STEPS = [
 	"confirm-release",
 	"update-version",
 	"run-local-checks",
+	"format-changes",
 	"git-commit",
 	"git-push",
 	"trigger-workflow",
@@ -353,6 +355,7 @@ const PHASE_MAP: Record<Phase, Step[]> = {
 		"confirm-release",
 		"update-version",
 		"run-local-checks",
+		"format-changes",
 		"git-commit",
 		"git-push",
 		"trigger-workflow",
@@ -582,6 +585,12 @@ async function main() {
 	if (shouldRunStep("run-local-checks")) {
 		console.log("==> Running Local Checks");
 		await runLocalChecks(releaseOpts);
+	}
+
+	// After the local checks: `cargo check` regenerates `sandbox-agent/docs/openapi.json`.
+	if (shouldRunStep("format-changes")) {
+		console.log("==> Formatting Changed Files");
+		await formatChangedFiles(releaseOpts);
 	}
 
 	if (shouldRunStep("git-commit")) {
