@@ -7,6 +7,7 @@ import type {
 	ConversationId,
 	ConversationOwnership,
 	ConversationView,
+	ConversationWindow,
 	Cursor,
 	EntryId,
 	EntryQuery,
@@ -136,7 +137,11 @@ export function createPiActions(options: ResolvedPiOptions) {
 	 * only. `T` is the starting value `start` in `watches.ts` returns for the
 	 * kind in `spec`; each action below names it.
 	 */
-	const watchFor = <T>(c: PiContext, spec: WatchSpec) =>
+	const watchFor = <T>(
+		c: PiContext,
+		spec: WatchSpec,
+		window?: ConversationWindow,
+	) =>
 		run(c, async (harness, context) => {
 			const connId = connectionId(c);
 			const runtime = piRuntime(c);
@@ -148,6 +153,7 @@ export function createPiActions(options: ResolvedPiOptions) {
 				connId,
 				spec,
 				() => requireWatchTarget(harness, spec, context),
+				window,
 			)) as T;
 		});
 	const unwatchFor = (c: PiContext, spec: WatchSpec) =>
@@ -400,12 +406,33 @@ export function createPiActions(options: ResolvedPiOptions) {
 					);
 					return waiting(() => conversation.waitForIdle(context));
 				}),
-			/** The structural view; then `pi.view` frames with Chord operations to this connection. */
-			watch: (c: PiContext, conversationId: ConversationId) =>
-				watchFor<{ value: ConversationView }>(c, {
-					kind: "view",
-					conversationId,
-				}),
+			/**
+			 * The structural view; then `pi.view` frames with Chord operations to
+			 * this connection. `window` is Pi's: `from` selects the first value
+			 * only, and `min` and `max` are kept, so a reattach after wake has the
+			 * same bounds. Watching again replaces them.
+			 */
+			watch: (
+				c: PiContext,
+				conversationId: ConversationId,
+				window?: ConversationWindow,
+			) =>
+				watchFor<{ value: ConversationView }>(
+					c,
+					{
+						kind: "view",
+						conversationId,
+						...(window?.min === undefined && window?.max === undefined
+							? {}
+							: {
+									window: {
+										...(window.min === undefined ? {} : { min: window.min }),
+										...(window.max === undefined ? {} : { max: window.max }),
+									},
+								}),
+					},
+					window,
+				),
 			unwatch: (c: PiContext, conversationId: ConversationId) =>
 				unwatchFor(c, { kind: "view", conversationId }),
 		},

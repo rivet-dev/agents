@@ -4,6 +4,7 @@ import type {
 	ConversationDocToken,
 	ConversationId,
 	ConversationView,
+	ConversationWindow,
 	Harness,
 	JsonObject,
 	TaskGraph,
@@ -97,8 +98,10 @@ function watchKey(spec: WatchSpec): string {
 /**
  * Starts a watch for a connection, stored so it comes back after sleep, and
  * returns the value it starts from. Watching the same thing again restarts
- * it with a fresh value. `requireTarget` runs in the queue too, so a watch
- * and an unwatch take effect in the order they reach this queue.
+ * it with a fresh value and replaces the stored spec. `window` is the first
+ * value's window. `requireTarget` runs in the queue too, so a watch and an
+ * unwatch take effect in the order they reach this queue. A watch Pi refuses,
+ * such as for a bad window, is not stored, and the one before it keeps going.
  */
 export async function watch(
 	actor: PiContext,
@@ -108,12 +111,31 @@ export async function watch(
 	connId: string,
 	spec: WatchSpec,
 	requireTarget: () => Promise<void>,
+	window?: ConversationWindow,
 ): Promise<unknown> {
 	const key = watchKey(spec);
 	return serially(watches, async () => {
 		await requireTarget();
-		await saveWatch(actor.db, { connId, key, spec });
-		return attach(actor, watches, harness, documents, connId, key, spec, false);
+		const initial = await attach(
+			actor,
+			watches,
+			harness,
+			documents,
+			connId,
+			key,
+			spec,
+			false,
+			window,
+		);
+		try {
+			await saveWatch(actor.db, { connId, key, spec });
+		} catch (error) {
+			const active = watches.byConnection.get(connId)?.get(key);
+			watches.byConnection.get(connId)?.delete(key);
+			await active?.stop();
+			throw error;
+		}
+		return initial;
 	});
 }
 
@@ -209,12 +231,8 @@ async function attach(
 	key: string,
 	spec: WatchSpec,
 	resend: boolean,
+	window?: ConversationWindow,
 ): Promise<unknown> {
-	const byKey =
-		watches.byConnection.get(connId) ?? new Map<string, ActiveWatch>();
-	watches.byConnection.set(connId, byKey);
-	await byKey.get(key)?.stop();
-
 	let seq = 0;
 	let active: ActiveWatch | undefined;
 	const send = <K extends keyof PiWatchEvents>(
@@ -228,6 +246,7 @@ async function attach(
 		}
 		conn.send(name, { ...frame, seq: seq++ });
 	};
+	// Started before the watch it replaces stops, so a watch Pi refuses leaves that one running.
 	const started = await start(
 		actor.log,
 		harness,
@@ -235,10 +254,15 @@ async function attach(
 		spec,
 		send,
 		resend,
+		window,
 	);
 	active = started;
-	byKey.set(key, started);
 	if (!resend) seq = 1;
+	const byKey =
+		watches.byConnection.get(connId) ?? new Map<string, ActiveWatch>();
+	watches.byConnection.set(connId, byKey);
+	await byKey.get(key)?.stop();
+	byKey.set(key, started);
 	return started.initial;
 }
 
@@ -255,6 +279,7 @@ async function start(
 	spec: WatchSpec,
 	send: Send,
 	resend: boolean,
+	window: ConversationWindow | undefined,
 ): Promise<ActiveWatch & { initial: unknown }> {
 	const context = BACKGROUND_CONTEXT;
 	switch (spec.kind) {
@@ -263,7 +288,8 @@ async function start(
 			const conversation = await harness.conversation(conversationId, context);
 			if (!conversation)
 				throw new Error(`conversation ${conversationId} does not exist`);
-			const view = await conversation.watch(context);
+			// A reattach has no `window`, so it keeps the stored bounds.
+			const view = await conversation.watch(context, window ?? spec.window);
 			if (resend) send("pi.view", { conversationId, value: view.value });
 			view.start(async (call) => {
 				if (call.kind === "value")

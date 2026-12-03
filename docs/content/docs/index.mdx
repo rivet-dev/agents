@@ -282,6 +282,14 @@ The `conversation.watch(id)` action returns `{ value }`, the conversation's view
 - The `seq` number goes up by one for each frame. A gap in `seq` means call `conversation.watch` again.
 - To stop listening, call `conversation.unwatch(id)`.
 
+`conversation.watch(id, window)` takes Pi Durable's `ConversationWindow`. `min` (default 50) and `max` (default twice `min`) bound the entries in the view, and `from` sets where the first value starts. The connection keeps `min` and `max`, so a view sent again, such as after Pi Durable reopens, has the same bounds. Watching again replaces them. A window Pi refuses rejects the call, and the connection keeps its current watch.
+
+To keep the whole transcript across reconnects, merge every view into Pi Durable's `ConversationTranscript`, which loads older entries through `conversation.entries`. Watch with its `resume` window, so a reconnect sends only what the client missed:
+
+<CodeSnippet file="examples/docs/pi/reconnect.ts" title="reconnect.ts" />
+
+`transcript.merge(view).items` has the entries and a placeholder for any gap. Call `transcript.loadEarlier()` or `transcript.fillGap()` to load them.
+
 | In the view | What it shows |
 | --- | --- |
 | `entries` | The newest entries of the transcript, starting with the newest 50. |

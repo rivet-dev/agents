@@ -1,4 +1,7 @@
-import type { ConversationId } from "@earendil-works/pi-durable";
+import type {
+	ConversationId,
+	ConversationWindow,
+} from "@earendil-works/pi-durable";
 import type { RawAccess } from "rivetkit/db";
 import { migrations } from "rivetkit/unstable/migrations";
 import { PI_DURABLE_TABLES } from "./actor-sqlite.js";
@@ -73,7 +76,12 @@ export type StoredWatch = {
 };
 
 export type WatchSpec =
-	| { kind: "view"; conversationId: ConversationId }
+	| {
+			kind: "view";
+			conversationId: ConversationId;
+			/** The bounds a reattach keeps. `from` selects only the first value, so it is not stored. */
+			window?: Pick<ConversationWindow, "min" | "max">;
+	  }
 	| { kind: "taskGraph" }
 	| { kind: "doc"; docKind: string; conversationId: ConversationId };
 
@@ -83,7 +91,7 @@ export async function saveWatch(
 ): Promise<void> {
 	await db.execute(
 		`INSERT INTO pi_durable_watch (conn_id, watch_key, spec_json) VALUES (?, ?, ?)
-		 ON CONFLICT (conn_id, watch_key) DO NOTHING`,
+		 ON CONFLICT (conn_id, watch_key) DO UPDATE SET spec_json = excluded.spec_json`,
 		watch.connId,
 		watch.key,
 		JSON.stringify(watch.spec),
