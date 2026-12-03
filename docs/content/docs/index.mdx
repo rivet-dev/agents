@@ -102,7 +102,7 @@ Each action is a `POST` to the gateway with its arguments in `args`. See [Call A
 </Tab>
 </Tabs>
 
-The `prompt` action waits for the run to finish and returns `{ status, text }`. A model error doesn't reject it: `status` is `unanswered`, with Pi's reason. Sending the same `requestId` again returns the first answer instead of running twice.
+The `prompt` action waits for the answer and returns `{ status, text }`. A model error doesn't reject it: `status` is `unanswered`, with Pi's reason. Sending the same `requestId` again returns the first answer instead of running twice.
 
 </Step>
 
@@ -266,6 +266,7 @@ When the context fills up, the agent summarizes older messages and keeps going. 
 
 - It gets `{ conversationId, text, message }`. Responses that only call tools aren't final answers, so they don't call it.
 - It runs inside the run, so an answer that finishes after a crash or restart is still delivered. If the Actor stops while `onAnswer` is running, it can run again for the same answer.
+- It runs only for an answer that stands. If an `onYield` hook or its tasks send the agent back, the rejected answer doesn't call it. It runs after `prompt` gets the answer, and the conversation stays busy until it finishes. To read what `onAnswer` wrote, call `harness.waitForIdle()` first.
 - A throw goes to `onReport` and leaves the answer in the conversation.
 - It runs in conversations that use the default extensions. A conversation that selects its extensions by name doesn't get it.
 

@@ -32,7 +32,7 @@ export type PiOnAnswer = (
 export const ANSWER_EXTENSION = "rivet-pi-on-answer";
 
 /**
- * The app's registry and settings plus an extension whose `onYield` hook calls
+ * The app's registry and settings plus an extension whose `afterRun` hook calls
  * `onAnswer` with this actor's context. A registry's hooks are shared by every
  * actor, so the actor's own view of the registry is the only place that knows
  * which actor answered.
@@ -55,8 +55,15 @@ function answerExtension(
 		name: ANSWER_EXTENSION,
 		hooks: [
 			hook(GenerationTask, {
-				onYield: async (message, api, context) => {
-					// A run that resumes after a crash yields the same answer again.
+				// `afterRun`, not `onYield`: Pi asks it only for an answer that stands,
+				// and an app's own `onYield` hook cannot stop it.
+				afterRun: async (run, api, context) => {
+					// A terminate round ends the run with tool calls, not an answer.
+					if (run.reason !== "answer") return undefined;
+					const message = (await api.entry(run.answer, context))?.model?.[0];
+					if (message?.role !== "assistant") return undefined;
+					// Pi asks again after a crash. Earlier versions memoized the same key
+					// in `onYield`.
 					const key = `${ANSWER_EXTENSION}:${message.responseId ?? message.timestamp}`;
 					if (await api.memo<boolean>(key, context)) return undefined;
 					try {
