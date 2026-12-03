@@ -62,7 +62,12 @@ export function freestyleProvider(
 			return freestyleSandbox(vm, cwd);
 		},
 		suspend: async (_c, id) => {
-			await ignoreMissingVm(freestyle().vms.ref(id).pause());
+			const vm = freestyle().vms.ref(id);
+			await ignoreMissingVm(
+				(async () => {
+					if ((await vm.data()).state === "running") await vm.pause();
+				})(),
+			);
 		},
 		destroy: async (_c, id) => {
 			await ignoreMissingVm(freestyle().vms.delete(id));

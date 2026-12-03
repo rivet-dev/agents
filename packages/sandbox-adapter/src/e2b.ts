@@ -40,7 +40,12 @@ export function e2bProvider(options: E2BProviderOptions = {}): SandboxProvider {
 			}
 		},
 		suspend: async (_c, id) => {
-			await E2BSandbox.pause(id, options.create);
+			try {
+				await E2BSandbox.pause(id, options.create);
+			} catch (error) {
+				if (error instanceof SandboxNotFoundError) return;
+				throw error;
+			}
 		},
 		destroy: async (_c, id) => {
 			await E2BSandbox.kill(id, options.create);

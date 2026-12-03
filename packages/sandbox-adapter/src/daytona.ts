@@ -43,10 +43,21 @@ export function daytonaProvider(
 			return daytonaSandbox(sandbox, cwd);
 		},
 		suspend: async (_c, id) => {
-			await (await daytona().get(id)).stop();
+			try {
+				const sandbox = await daytona().get(id);
+				if (sandbox.state === SandboxState.STARTED) await sandbox.stop();
+			} catch (error) {
+				if (error instanceof DaytonaNotFoundError) return;
+				throw error;
+			}
 		},
 		destroy: async (_c, id) => {
-			await (await daytona().get(id)).delete();
+			try {
+				await (await daytona().get(id)).delete();
+			} catch (error) {
+				if (error instanceof DaytonaNotFoundError) return;
+				throw error;
+			}
 		},
 	};
 }
