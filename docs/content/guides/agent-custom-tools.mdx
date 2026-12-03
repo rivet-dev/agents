@@ -44,7 +44,7 @@ npm add @earendil-works/pi-schema
 Both `defineTool` and `defineExtension` come from `@earendil-works/pi-durable`. A tool is installed through an [extension](/guides/pi-extensions), and by default every conversation uses every installed extension.
 
 - The model reads the tool's `description` and calls it with arguments that match `parameters`. Pi rejects a call whose arguments don't match.
-- The model reads `content` as the result. Clients get `details` for your UI.
+- The model reads `output` as the result. Clients get `details` for your UI.
 - A thrown error, like the 404 in `fetchOrder`, becomes an error result. The model reads the message and can try something else.
 - The `context.abortSignal` aborts when the run is cancelled or the Actor stops, so a Stop from the client also cancels the request. Until the tool returns, the Actor can't sleep, and an upgrade waits for it.
 

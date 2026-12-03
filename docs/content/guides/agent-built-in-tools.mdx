@@ -7,7 +7,7 @@ Built-in tools are Pi's own file and shell tools. The `CodingTools` extension fr
 
 | Tool | What it does |
 | --- | --- |
-| `read` | Reads a text file. The model reads a long file in parts. |
+| `read` | Reads a text file, or a PNG, JPEG, GIF, or WebP image. The model reads a long file in parts. |
 | `write` | Creates or replaces a file. |
 | `edit` | Changes part of a file. |
 | `bash` | Runs a shell command. |
@@ -59,6 +59,6 @@ Each tool also has its own factory: `createReadTool`, `createWriteTool`, `create
 - A client can narrow the tools of one conversation with `conversation.configure(id, { tools: ["read"] })`.
 - In a sandbox, the file tools reject paths outside the sandbox's working directory.
 - The `bash` tool accepts a timeout, and long output is truncated before it reaches the model.
-- Images aren't supported yet. The `read` tool returns an error for an image file.
+- The `read` tool sends an image to the model as an attachment. Without an image processor, it sends PNG, JPEG, GIF, and WebP files up to 2000×2000 pixels and 4.5 MB as they are, and refuses larger images and other formats. To resize and convert them, install `createCodingTools({ images: await createNodePhotonImages() })` from Pi Durable. A model without image input sees a placeholder instead.
 
 To give an agent your own tools, see [Custom Tools](/guides/agent-custom-tools).

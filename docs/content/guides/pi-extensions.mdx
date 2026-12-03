@@ -46,6 +46,7 @@ An extension is a named bundle of what an agent runs with: tools, prompt section
 | `hooks` | Code that runs around model requests, tool calls, and compaction. | [Hooks](#hooks) |
 | `wraps` | Decorators for a tool or section, by name. | [Wrap a tool](#wrap-a-tool) |
 | `tasks` | Multi-step work that resumes after a crash. | [Tools and tasks](/agents/docs#tools-and-tasks) |
+| `namespace` | A name and description that group the extension's tools for Pi's code mode. Code mode doesn't run in `pi()` environments yet. | [Pi Durable README](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md) |
 
 By default, every conversation uses every installed extension, in install order. When two selected extensions have a tool with the same name, the later one wins.
 
@@ -57,15 +58,17 @@ A hook runs inside a built-in task, such as a tool call, in every conversation t
 
 | Hook | Task | Runs | Can |
 | --- | --- | --- | --- |
-| `beforeTool` | `ToolTask` | Before a tool call runs. | Block the call or rewrite its arguments. A throw also blocks it. |
-| `afterTool` | `ToolTask` | After a tool call returns. | Replace the result. |
+| `beforeTool` | `ToolTask` | Before a tool call runs, and again each time a parked call wakes. | Block the call, rewrite its arguments, or park it with `{ sleep: { signals, until } }`. A throw also blocks it. |
+| `afterTool` | `ToolTask` | After every result a tool call writes, also the error results Pi writes itself, such as for a blocked or interrupted call. | Replace the result. |
 | `beforeRequest` | `GenerationTask` | Before every model request. | Replace the messages of that request only. |
+| `beforeProviderRequest` | `GenerationTask` | After pi-ai builds the provider's request body, before it is sent. | Replace that body, such as to set a provider-specific field. |
 | `afterResponse` | `GenerationTask` | After every model response. | Observe it. |
-| `afterTools` | `GenerationTask` | After every tool call of a round finishes. | Observe the results. |
-| `onYield` | `GenerationTask` | When the model gives a final answer. | Continue the run with another user message. |
+| `afterTools` | `GenerationTask` | After every tool call of a round finishes. | Return `{ tasks }` to run before the round ends. |
+| `onYield` | `GenerationTask` | When the model gives a final answer. The first hook that returns a result wins. | Return `{ kind: "continue", continue }` to continue the run with another user message, or `{ kind: "tasks", tasks }` that decide whether the answer stands, such as a review. |
+| `afterRun` | `GenerationTask` | After a run's answer stands. | Return `{ tasks }` to run before the run ends, such as tests after a run that edited files. |
 | `beforeCompact` | `CompactionTask` | Before a compaction summarizes the conversation. | Decline it or supply your own summary. |
 
-Hooks run in the agent Actor on your worker, so they can call your APIs. To enforce a rule in every conversation, keep its extension in the default selection. To approve tool calls one by one, see [Human in the Loop](/guides/agent-human-in-the-loop).
+Hooks build tasks with Pi's `hookTask()`. Hooks run in the agent Actor on your worker, so they can call your APIs. To enforce a rule in every conversation, keep its extension in the default selection. To approve tool calls one by one, see [Human in the Loop](/guides/agent-human-in-the-loop).
 
 ## Wrap a tool
 

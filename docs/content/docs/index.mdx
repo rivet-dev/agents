@@ -296,12 +296,18 @@ To keep the whole transcript across reconnects, merge every view into Pi Durable
 | `entries` | The newest entries of the transcript, starting with the newest 50. |
 | `before` | The id of the entry just before `entries`. It is absent when `entries` reaches the start of the transcript. |
 | `docs["pi.live"].run` | Present while a run is in progress. |
-| `docs["pi.live"].generation` | The partial answer in `message`, and the retry backoff in `retry`. |
-| `docs["pi.live"].tools` | The tools of the current round, each with a `name`, a `status`, and its running `output`. |
+| `docs["pi.live"].generation` | The partial answer in `message`, the retry backoff in `retry`, and a deferred response being polled in `deferred`. |
+| `docs["pi.live"].tools` | The tools of the current round, each with a `name`, a `status` (`pending`, `running`, `sleeping` or `waiting` while parked, `done`), and its running `output`. |
+| `docs["pi.live"].nestedTools` | Calls a running tool made through `executeTool()`. |
 | `docs["pi.live"].compactions` | Older messages are being summarized to free up context. |
+| `docs["pi.live"].compactionFailure` | Why the newest compaction failed. |
 | `docs["pi.live"].runFailure` | Why the newest run ended without an answer. |
+| `docs["pi.agent"]` | What the conversation runs with: model, thinking level, extensions, tools, instructions, `maxTurns`, and compaction settings. |
+| `docs["pi.provider"]` | The session id providers get for prompt caching. |
 | `docs["pi.inbox"]` | Messages waiting for the current run. |
 | `docs["pi.usage"]` | The conversation's token and cost totals. |
+
+To resume a run that ended without an answer, such as after a model error, call `conversation.submit(id, { type: "continue" })`. The model answers the context as it is. It rejects with `ConversationBusy` while a run is working.
 
 To read older entries, pass `before` to `conversation.entries(id, { maxEntryId: before }, limit)`. To read the messages the model sees, call `conversation.context(id)`, which returns `{ messages }`.
 
@@ -597,7 +603,7 @@ The agent loop runs in an Actor on your backend, and the commands the model choo
 
 - Model keys, sandbox provider keys, and the secrets your [custom tools](/guides/agent-custom-tools) use stay on your worker. The model and the sandbox never see them.
 - [User subscription](/guides/user-subscriptions) logins stay in your `credentials` Actor. The agent never receives a refresh token.
-- A conversation stores every message and tool result, and clients can read them with `conversation.context` or watch them as events, so keep secrets out of tool results and error messages.
+- A conversation stores every message and tool result, and clients can read them with `conversation.context` or `conversation.watch`, so keep secrets out of tool results and error messages.
 - [Traces](/guides/agent-observability) never record prompt text, tool arguments, or tool results.
 
 ### Who can connect
@@ -613,10 +619,9 @@ The agent loop runs in an Actor on your backend, and the commands the model choo
 - **Plain tool calls aren't rerun after a crash.** Use a task or `replay: "safe"`.
 - **A tool that ignores its abort signal blocks sleep.** An upgrade then waits up to `sleepGracePeriod` for it to finish.
 - **A cut-off model request is sent again from the start.**
-- **No image reads, and no binary writes** in a sandbox.
+- **No binary writes** in a sandbox.
 - **Waits cap at ten minutes.** For longer jobs, use `conversation.submit` and stream.
 - **No `db` option.** `pi()` owns the Actor's database. Create your own tables in `c.db` from `onWake`, as in [Tools and hooks with the Actor's context](#tools-and-hooks-with-the-actors-context), or keep data in documents or another Actor.
-- **No built-in approval flow.** See [Human in the Loop](/guides/agent-human-in-the-loop).
 - **Roll forward only.** See [Upgrades](#upgrades).
 - **Node.js 22.19 or later.**
 
