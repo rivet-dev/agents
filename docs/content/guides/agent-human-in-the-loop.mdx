@@ -3,7 +3,7 @@ title: "Human in the Loop"
 description: "Make a tool wait for a person's approval before it acts."
 ---
 
-Pi has no built-in approval flow, so the check goes in the tool. A tool can refuse to act until a person approves, and the model can't skip it: `deploy` only runs after someone approves that exact deploy.
+This guide puts the check in the tool: `deploy` only runs after someone approves that exact deploy, and the model can't skip it. Pi can also park a tool call before it runs: a `beforeTool` hook returns `{ sleep: { signals } }`, and your approve action delivers the decision with `c.pi.signal`. See [Gates before a tool runs](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#gates-before-a-tool-runs) in Pi Durable's README.
 
 <div style="overflow-x:auto">
 <svg viewBox="0 0 600 256" role="img" aria-label="The agent&#x27;s deploy tool creates an approval Actor and ends the run, and the UI shows the request. On the next call it calls consume on the approval Actor. Approve calls approve on the approval Actor and prompts the agent, which calls deploy again." style="width:100%;min-width:520px;max-width:600px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
