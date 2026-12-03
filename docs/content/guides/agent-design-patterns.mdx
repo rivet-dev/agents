@@ -85,7 +85,7 @@ A lead agent hands a focused task to a specialist with its own tools and waits f
 
 The `get_order` tool in `get-order.ts` is the one from [Custom Tools](/guides/agent-custom-tools).
 
-See [Subagents](/guides/subagents).
+Here each specialist is its own Actor with its own tools and sandbox, and the tool holds the lead's process while it waits. When the subagent only needs a fresh context in the lead's environment, run it as a child conversation in the same agent instead. The tool call parks until the child's submission settles, and aborting the lead aborts the child. See [Subagents](/guides/subagents) to choose between them.
 
 ## Agents Messaging Each Other
 
