@@ -14,10 +14,8 @@ import {
 	type HarnessSettings,
 	type ModelRef,
 } from "@earendil-works/pi-durable";
-import type { ExecutionEnv } from "@earendil-works/pi-durable/env";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
-import type { Sandbox, SandboxProvider } from "@rivet-dev/sandbox-adapter";
-import { sandboxEnv } from "@rivet-dev/sandbox-adapter/pi";
+import type { SandboxProvider } from "@rivet-dev/sandbox-adapter";
 import { type ActorContext, UserError } from "rivetkit";
 import type { DatabaseProvider, RawAccess } from "rivetkit/db";
 import type { PiAccess } from "./actor.js";
@@ -45,7 +43,7 @@ import {
 	emptyCredentialStore,
 	type PiModelOptions,
 } from "./models.js";
-import { loadPiSandbox, savePiSandbox } from "./storage.js";
+import { SandboxSlot } from "./sandbox.js";
 import { createPiTelemetry, withCallerSpan } from "./tracing.js";
 import { WakeSlot } from "./wake.js";
 import {
@@ -70,13 +68,6 @@ export type PiContext = ActorContext<
 	any,
 	any
 >;
-
-/** The sandbox Pi's tools run in for this actor generation. */
-export interface ConnectedSandbox {
-	provider: SandboxProvider;
-	id: string;
-	sandbox: Sandbox;
-}
 
 /**
  * Options accepted by `pi()` on top of ordinary actor config. The Pi
@@ -143,7 +134,7 @@ export interface PiRuntime {
 	calls: number;
 	/** Resolves at the next change of `host` or `calls`. */
 	changed: PromiseWithResolvers<void>;
-	sandbox?: Promise<ConnectedSandbox>;
+	readonly sandbox?: SandboxSlot;
 	/**
 	 * The `onWake` context. Background work (keep-awake, scheduled wakes, the
 	 * sandbox, opening) uses it, because an action's context is cancelled
@@ -162,6 +153,7 @@ export function createPiRuntime(options: ResolvedPiOptions): PiRuntime {
 		host: { kind: "idle" },
 		calls: 0,
 		changed: Promise.withResolvers(),
+		sandbox: options.sandbox ? new SandboxSlot(options.sandbox) : undefined,
 		watches: createConnectionWatches(),
 	};
 }
@@ -501,8 +493,8 @@ async function openHarness(
 				settings,
 				env:
 					options.env ??
-					(options.sandbox
-						? sandboxEnvBuilder(c, runtime, options.sandbox)
+					(runtime.sandbox
+						? runtime.sandbox.env(c)
 						: (target) =>
 								databaseEnv(c.db, {
 									id: `pi-files:${c.actorId}`,
@@ -615,34 +607,6 @@ function startingAgent(
 	};
 }
 
-/**
- * Builds the sandbox env without connecting, so a model request or a custom
- * tool call never creates a sandbox. The sandbox connects on the first file
- * or shell operation. A provider that does not report its working directory
- * connects first, because the env needs that directory.
- */
-function sandboxEnvBuilder(
-	c: PiContext,
-	runtime: PiRuntime,
-	provider: SandboxProvider,
-): NonNullable<HarnessOptions["env"]> {
-	const connect = async () => {
-		runtime.sandbox ??= connectSandbox(c, provider).catch((error: unknown) => {
-			runtime.sandbox = undefined;
-			throw error;
-		});
-		return (await runtime.sandbox).sandbox;
-	};
-	return async (target): Promise<ExecutionEnv> => {
-		const root = provider.cwd ?? (await connect()).cwd;
-		return sandboxEnv(connect, {
-			id: `${provider.name}:${c.actorId}`,
-			root,
-			cwd: target.cwd,
-		});
-	};
-}
-
 function reportBlockedTasks(c: PiContext, inspection: HarnessInspection): void {
 	for (const task of inspection.tasks) {
 		if (task.state.kind !== "blocked") continue;
@@ -732,7 +696,6 @@ async function drainAndClose(
  */
 export async function closeHarness(c: PiContext, stop: PiStop): Promise<void> {
 	const runtime = piRuntime(c);
-	const options = runtime.options;
 	const errors: unknown[] = [];
 	// An open in progress finishes first, so the stop closes what it opened.
 	await settled(runtime);
@@ -746,11 +709,10 @@ export async function closeHarness(c: PiContext, stop: PiStop): Promise<void> {
 		);
 	}
 
-	const provider = options.sandbox;
-	if (provider) {
-		await closeSandbox(c, provider, runtime.sandbox, stop).catch(
-			(error: unknown) => errors.push(error),
-		);
+	if (runtime.sandbox) {
+		await runtime.sandbox
+			.close(c, stop)
+			.catch((error: unknown) => errors.push(error));
 	}
 
 	if (errors.length === 1) throw errors[0];
@@ -816,65 +778,4 @@ export function exposePi(c: PiContext, unavailable?: unknown): void {
 		},
 		configurable: true,
 	});
-}
-
-/**
- * Connects to the actor's sandbox, creating one when none is stored or the
- * provider reports the stored one no longer exists. A new sandbox id is saved
- * as soon as `create` returns, so a failure later in the start reuses it. Any
- * other connect failure is thrown, so a temporary outage never replaces a
- * sandbox.
- */
-export async function connectSandbox(
-	c: PiContext,
-	provider: SandboxProvider,
-): Promise<ConnectedSandbox> {
-	const existing = await loadPiSandbox(c.db);
-	if (existing && existing.provider !== provider.name) {
-		throw new Error(
-			`pi sandbox was created by provider ${existing.provider}, but the actor now uses ${provider.name}`,
-		);
-	}
-	if (existing) {
-		const sandbox = await provider.connect(c, existing.id);
-		if (sandbox) return { provider, id: existing.id, sandbox };
-		c.log.warn({
-			msg: "pi sandbox no longer exists, creating a new one; files from the previous sandbox are lost",
-			provider: provider.name,
-			sandboxId: existing.id,
-		});
-	}
-	const id = await provider.create(c);
-	await savePiSandbox(c.db, { provider: provider.name, id });
-	const sandbox = await provider.connect(c, id);
-	if (!sandbox) {
-		throw new Error(
-			`pi sandbox ${provider.name}/${id} was not found right after it was created`,
-		);
-	}
-	return { provider, id, sandbox };
-}
-
-/**
- * Suspends the sandbox this generation connected when the actor sleeps. On
- * destroy it destroys the actor's sandbox, also one stored by an earlier
- * generation that this one never connected.
- */
-export async function closeSandbox(
-	c: PiContext,
-	provider: SandboxProvider,
-	connection: Promise<ConnectedSandbox> | undefined,
-	stop: PiStop,
-): Promise<void> {
-	const connected = await connection?.catch(() => undefined);
-	if (stop.reason === "sleep") {
-		if (connected && provider.suspend) await provider.suspend(c, connected.id);
-		return;
-	}
-	if (!provider.destroy) return;
-	const stored = connected ? undefined : await loadPiSandbox(c.db);
-	const id =
-		connected?.id ??
-		(stored?.provider === provider.name ? stored.id : undefined);
-	if (id !== undefined) await provider.destroy(c, id);
 }

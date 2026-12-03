@@ -8,6 +8,10 @@ import { join } from "node:path";
 // down, and a new engine that finds it locked exits. So each file gets its own
 // data directory (under HOME) and port.
 // `engine-root.ts` removes the run's directory when the run ends.
+// Preserve Docker CLI config (such as OrbStack/Desktop contexts) before redirecting HOME.
+if (!process.env.DOCKER_CONFIG && process.env.HOME) {
+	process.env.DOCKER_CONFIG = join(process.env.HOME, ".docker");
+}
 process.env.HOME = mkdtempSync(
 	join(process.env.RIVET_PI_TEST_ROOT ?? tmpdir(), "home-"),
 );
