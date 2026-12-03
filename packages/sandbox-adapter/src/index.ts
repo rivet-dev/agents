@@ -68,8 +68,19 @@ export interface SandboxProvider {
 	create(c: SandboxActorContext): Promise<string>;
 	/** Connects to an existing sandbox. Returns undefined when the provider reports that it no longer exists. */
 	connect(c: SandboxActorContext, id: string): Promise<Sandbox | undefined>;
-	/** Releases resources while the actor sleeps. When omitted, the sandbox stops itself when idle or keeps running, depending on the provider. */
+	/**
+	 * Releases resources while the actor sleeps. Must be a no-op when the
+	 * sandbox is already suspended or no longer exists; real failures (such as
+	 * authentication, rate limit, 5xx, or network errors) still throw. When
+	 * omitted, the sandbox stops itself when idle or keeps running, depending on
+	 * the provider.
+	 */
 	suspend?(c: SandboxActorContext, id: string): Promise<void>;
-	/** Permanently deletes the sandbox when the actor is destroyed. When omitted, the sandbox is left in place. */
+	/**
+	 * Permanently deletes the sandbox when the actor is destroyed. Must be a
+	 * no-op when the sandbox no longer exists; real failures (such as
+	 * authentication, rate limit, 5xx, or network errors) still throw. When
+	 * omitted, the sandbox is left in place.
+	 */
 	destroy?(c: SandboxActorContext, id: string): Promise<void>;
 }

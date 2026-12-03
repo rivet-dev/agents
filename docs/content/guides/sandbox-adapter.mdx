@@ -142,6 +142,7 @@ Implement `SandboxProvider` over your sandbox service. See [Write your own provi
 
 - **`cwd`** is optional. Set it when the working directory is known before a connect. Pi then connects only when a tool first uses the sandbox. Without it, Pi must connect to learn the directory.
 - **`runRemoteProcess`** is optional. Use it when your service keeps a process's output by sequence number and has no way to wait for exit. It polls every 100 milliseconds, streams output to `onData`, and applies `timeoutMs` and `signal`.
+- **`suspend` and `destroy`** must be no-ops when the sandbox is already suspended (`suspend`) or no longer exists (both). Real failures, such as authentication, rate limit, server, or network errors, must still throw.
 
 Pass the result to your Actor in place of `dockerProvider()`, or to `pi()` as `sandbox`.
 
