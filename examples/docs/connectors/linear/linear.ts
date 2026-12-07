@@ -1,13 +1,11 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { LinearClient } from "@linear/sdk";
 import { Hono } from "hono";
 import { createClient } from "rivetkit/client";
+import { linear } from "./reply";
 import type { registry } from "./server";
 
-export type LinearComment = { commentId: string; issueId: string; text: string };
-
 const trigger = process.env.LINEAR_TRIGGER ?? "@agent";
-const linear = new LinearClient({ apiKey: process.env.LINEAR_API_KEY });
+// The Linear user the API key belongs to, which posts the agent's replies.
 const agentUserId = linear.viewer.then((viewer) => viewer.id);
 const client = createClient<typeof registry>();
 
@@ -20,6 +18,7 @@ linearRoutes.post("/webhook", async (c) => {
 	}
 
 	const payload = JSON.parse(body);
+	// Rejects replayed deliveries. Linear sets webhookTimestamp when it sends, retries included.
 	if (Math.abs(Date.now() - payload.webhookTimestamp) > 60 * 1000) return c.text("stale webhook", 401);
 
 	const comment = payload.data;
@@ -28,18 +27,18 @@ linearRoutes.post("/webhook", async (c) => {
 		payload.action === "create" &&
 		comment.issueId &&
 		comment.body.includes(trigger) &&
+		// Skipping the agent's own comments stops reply loops.
 		comment.userId !== (await agentUserId)
 	) {
-		const agent = client.agent.getOrCreate(["linear", comment.issueId]);
-		await agent.receive({ commentId: comment.id, issueId: comment.issueId, text: comment.body });
+		const agent = client.agent.getOrCreate([comment.issueId]);
+		// Returns without waiting for the answer. A retried delivery carries the
+		// same comment id, and the requestId makes it a no-op.
+		await agent.submit(comment.body, { requestId: comment.id });
 	}
 	return c.body(null, 200);
 });
 
-export async function postReply(comment: LinearComment, reply: string | undefined) {
-	await linear.createComment({ issueId: comment.issueId, body: reply || "I finished without a reply." });
-}
-
+// Linear signs the raw body with the webhook's signing secret, as hex.
 function verifyLinearSignature(body: string, signature: string): boolean {
 	const secret = process.env.LINEAR_WEBHOOK_SECRET ?? "";
 	const expected = createHmac("sha256", secret).update(body).digest("hex");

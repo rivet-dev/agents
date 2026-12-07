@@ -1,31 +1,26 @@
 ---
 title: "Connect an Agent to Linear"
-description: "Mention an agent in a Linear issue comment."
+description: "Talk to an agent by mentioning it in a Linear issue comment."
 ---
 
-<div style="overflow-x:auto">
-<svg viewBox="0 0 640 220" role="img" aria-label="Linear sends a webhook to the /linear/webhook route. The route calls receive on the agent for the conversation and returns. The agent schedules its reply, runs the prompt, and posts the answer back to Linear." style="width:100%;min-width:520px;max-width:640px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
-  <defs>
-    <marker id="connector-linear-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
-  </defs>
-  <rect x="20" y="50" width="130" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
-  <rect x="230" y="50" width="160" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
-  <rect x="470" y="50" width="150" height="52" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
-  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
-    <path d="M151 76 L228 76" marker-end="url(#connector-linear-arrow)"/>
-    <path d="M391 76 L468 76" marker-end="url(#connector-linear-arrow)"/>
-    <path d="M545 103 L545 170 L85 170 L85 104" marker-end="url(#connector-linear-arrow)"/>
-  </g>
-  <text x="85" y="81" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Linear</text>
-  <text x="310" y="73" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Route</text>
-  <text x="310" y="90" text-anchor="middle" font-size="12" fill="#56524a">/linear/webhook</text>
-  <text x="545" y="73" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent Actor</text>
-  <text x="545" y="90" text-anchor="middle" font-size="12" fill="#56524a">receive, reply</text>
-  <text x="189.5" y="69" text-anchor="middle" font-size="12" fill="#56524a">webhook</text>
-  <text x="429.5" y="69" text-anchor="middle" font-size="12" fill="#56524a">receive()</text>
-  <text x="330" y="190" text-anchor="middle" font-size="12" fill="#56524a">createComment</text>
-</svg>
-</div>
+<Diagram
+  id="connect-linear"
+  label="Linear posts each Comment webhook to the /linear/webhook route of your HTTP server. The route verifies the signature and, for a new comment that contains the trigger, calls submit on the agent for that issue, then returns. When the agent answers, onAnswer posts the reply as a comment with the Linear SDK. The numbers show the order of the calls. There is one agent per Linear issue."
+  stackLabel="One per Linear issue"
+  nodes={[
+    { id: "linear", x: 20, y: 40, w: 150, title: "Linear", subtitle: "workspace webhook" },
+    { id: "server", kind: "group", x: 320, y: 18, w: 190, h: 84, title: "HTTP server" },
+    { id: "route", kind: "slot", x: 335, y: 52, w: 160, h: 36, title: "`/linear/webhook`" },
+    { id: "agent", x: 640, y: 40, product: "agents", stack: true, title: "`agent`", subtitle: "Pi agent" },
+  ]}
+  edges={[
+    { from: "linear", to: "route", label: "`Comment` created", step: 1 },
+    { from: "route", to: "agent", label: "`submit`", step: 2 },
+    { from: "agent", to: "linear", fromSide: "bottom", toSide: "bottom", via: [[725, 150], [95, 150]], label: "`onAnswer` comments on the issue", step: 3 },
+  ]}
+/>
+
+Each Linear issue gets its own agent. Comment with the trigger, such as `@agent`, and every later comment with it continues the same conversation.
 
 ## Quickstart
 
@@ -33,39 +28,59 @@ description: "Mention an agent in a Linear issue comment."
 
 <Step title="Create an API key">
 
-Create a Linear user for the agent, or use your own, and a <a href="https://linear.app/settings/account/security" target="_blank" rel="noopener noreferrer">personal API key</a> for it with read and create-comments access.
+Create a Linear user for the agent, or use your own. In its <a href="https://linear.app/settings/account/security" target="_blank" rel="noopener noreferrer">security settings</a>, create a personal API key that can read and create comments. Replies are posted as this user.
 
 </Step>
 
-<Step title="Add the route">
+<Step title="Add the webhook">
 
-```sh
-npm add @rivet-dev/pi rivetkit hono @linear/sdk
-```
-
-<CodeGroup workspace>
-<CodeSnippet file="examples/docs/connectors/linear/server.ts" title="server.ts" />
-<CodeSnippet file="examples/docs/connectors/linear/linear.ts" title="linear.ts" />
-</CodeGroup>
-
-Run the server with any runtime that serves a fetch handler, for example `npx srvx --import tsx server.ts`. See [HTTP Server](/actors/docs/http-server).
+In **Settings > API**, which needs admin rights, create a webhook with the URL `https://<your-host>/linear/webhook`. Select the **Comments** data change event and the teams to watch. Copy its signing secret.
 
 </Step>
 
 <Step title="Set the environment">
 
 ```sh
-LINEAR_WEBHOOK_SECRET=lin_wh_...
-LINEAR_API_KEY=lin_api_...
-LINEAR_TRIGGER=@agent
-ANTHROPIC_API_KEY=sk-ant-...
+npm add @rivet-dev/pi rivetkit hono @hono/node-server @linear/sdk
 ```
+
+```sh title=".env"
+LINEAR_WEBHOOK_SECRET=lin_wh_...  # verifies that deliveries come from Linear
+LINEAR_API_KEY=lin_api_...        # posts replies as the agent's user
+LINEAR_TRIGGER=@agent             # comments containing this start a reply
+ANTHROPIC_API_KEY=sk-ant-...      # the agent's model key
+```
+
+To use another provider, change `model` and set its key instead. See [Models](/docs/actors/agents/models#model-access).
 
 </Step>
 
-<Step title="Add the webhook">
+<Step title="Define the agent">
 
-In Linear's **Settings > Administration > API**, which needs admin rights, create a webhook with the URL `https://<your-worker>/linear/webhook` and the **Comments** resource type. Copy its signing secret. Comment `@agent` on an issue.
+<CodeSnippet file="examples/docs/connectors/linear/agent.ts" title="agent.ts" />
+
+The agent's key is the issue id, so `onAnswer` knows where to comment without the route passing it along. See [Deliver answers](/docs/actors/agents/conversations#deliver-answers).
+
+</Step>
+
+<Step title="Reply with a comment">
+
+<CodeSnippet file="examples/docs/connectors/linear/reply.ts" title="reply.ts" />
+
+</Step>
+
+<Step title="Route webhooks to the agent">
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/connectors/linear/linear.ts" title="linear.ts" />
+<CodeSnippet file="examples/docs/connectors/linear/server.ts" title="server.ts" />
+</CodeGroup>
+
+Run it with `npx tsx server.ts`, then comment `@agent` on an issue in a watched team. See [HTTP Server](/docs/actors/http-server) for running it in production.
+
+<Note>
+To test locally, run `ngrok http 3000` and use the ngrok URL as `https://<your-host>`.
+</Note>
 
 </Step>
 
@@ -73,24 +88,12 @@ In Linear's **Settings > Administration > API**, which needs admin rights, creat
 
 ## How it works
 
-- The route verifies the `Linear-Signature` HMAC against the raw body and rejects deliveries older than a minute.
-- Each Linear issue gets its own agent. Every comment with the trigger continues the same conversation.
-- The route never answers the agent's own comments, so replies do not loop.
-- The route only hands the comment to the agent's `receive` action and returns. The `receive` action schedules `reply`, which prompts the agent and posts the answer as a comment with the Linear SDK. The schedule is saved with the agent, so the reply still runs if the request that delivered the message goes away.
-- A message that arrives while the agent is answering waits as a follow-up, and gets its own reply when its run ends.
-- The prompt's `requestId` is the comment's id, so a comment that Linear delivers twice runs the agent only once.
+**Signatures.** Linear signs the raw body with the webhook's secret and sends the hex digest as `Linear-Signature`. The route verifies it before parsing, then rejects a delivery whose `webhookTimestamp` is more than a minute old, so a captured request can't be replayed.
 
-## Configure
+**Retries.** Linear expects a `200` within five seconds, and retries a failed delivery up to three times, after a minute, an hour, and six hours. `submit` returns long before the timeout. A retry has the same comment id, which the route passes as the `requestId`, so it never runs the agent twice.
 
-| Variable | Purpose |
-| --- | --- |
-| `LINEAR_WEBHOOK_SECRET` | **Required.** Verifies that deliveries come from Linear. |
-| `LINEAR_API_KEY` | **Required.** Posts replies as the agent's Linear user. |
-| `LINEAR_TRIGGER` | Text that makes a comment start a reply. Defaults to `@agent`. |
-| `ANTHROPIC_API_KEY` | **Required.** The agent's model key. For another provider, change `model` and set its key instead, such as `OPENAI_API_KEY` or `OPENROUTER_API_KEY`. See [Model access](/agents/docs#model-access). |
+**Loops.** The route skips comments by the API key's own user, so a reply that contains the trigger doesn't start another one. Edits and comments on project updates are ignored.
 
-## Supported events
+**Threads.** Replies are top-level comments on the issue, and one agent holds the issue's whole conversation. To answer inside a comment thread instead, key the agent by the thread's root comment, `comment.parentId ?? comment.id`, and pass it to `createComment` as `parentId`. A comment sent while the agent is answering waits as a follow-up and gets its own reply. See [Steer, follow up, or cancel](/docs/actors/agents/conversations#steer-follow-up-or-cancel).
 
-| Linear event | Webhook path | What the route does |
-| --- | --- | --- |
-| <a href="https://linear.app/developers/webhooks" target="_blank" rel="noopener noreferrer">`Comment`</a>, `create` | `/linear/webhook` | Hands the comment to the issue's agent, which replies with a comment. |
+**Rate limits.** Linear limits each API key by requests and by query complexity per hour, and returns a `RATELIMITED` error past either. One comment per answer stays far below them. See <a href="https://linear.app/developers/rate-limiting" target="_blank" rel="noopener noreferrer">Linear's rate limits</a>.

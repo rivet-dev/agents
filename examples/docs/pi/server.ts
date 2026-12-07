@@ -11,6 +11,7 @@ extensions.install(CodingTools);
 const agent = pi({
 	model: "anthropic/claude-opus-5-5",
 	registry: extensions,
+	// E2B: `npm add e2b` and set E2B_API_KEY.
 	sandbox: e2bProvider(),
 });
 

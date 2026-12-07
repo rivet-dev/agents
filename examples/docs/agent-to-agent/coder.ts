@@ -6,15 +6,23 @@ import { e2bProvider } from "@rivet-dev/sandbox-adapter/e2b";
 import { createClient } from "rivetkit/client";
 import type { registry } from "./server";
 
+// docs:start tool
 const requestReview = defineTool({
 	name: "request_review",
 	description: "Send a finished branch to the repository's reviewer. Don't wait for the review.",
 	parameters: obj({ repo: str(), branch: str(), summary: str() }),
-	execute: async ({ repo, branch, summary }) => {
-		await client.reviewer.getOrCreate([repo]).requestReview(`Review the ${branch} branch of https://github.com/${repo}: ${summary}`);
+	// A rerun after a crash reaches the same request through the memo below.
+	replay: "safe",
+	execute: async ({ repo, branch, summary }, api, context) => {
+		// The memo is saved with this tool call, so a rerun sends the same request id.
+		const requestId = await api.memo("review-request", crypto.randomUUID(), context);
+		await client.reviewer
+			.getOrCreate([repo])
+			.requestReview(`Review the ${branch} branch of https://github.com/${repo}: ${summary}`, requestId);
 		return { output: [{ type: "text", text: `Sent ${branch} for review.` }] };
 	},
 });
+// docs:end tool
 
 const extensions = createRegistry();
 extensions.install(CodingTools);

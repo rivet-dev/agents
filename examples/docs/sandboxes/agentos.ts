@@ -11,6 +11,7 @@ extensions.install(CodingTools);
 const agent = pi({
 	model: "anthropic/claude-opus-5-5",
 	registry: extensions,
+	// agentOS: no provider account or API key needed.
 	sandbox: agentOSProvider(),
 });
 

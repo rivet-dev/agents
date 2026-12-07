@@ -5,6 +5,7 @@ import { e2bProvider } from "@rivet-dev/sandbox-adapter/e2b";
 import { type Registry, setup, workflow } from "@rivet-dev/workflows";
 import { db } from "rivetkit/db";
 
+// docs:start agent
 const extensions = createRegistry();
 extensions.install(CodingTools);
 
@@ -15,6 +16,7 @@ const agent = pi({
 });
 
 type Agents = Registry<{ agent: typeof agent }>;
+// docs:end agent
 
 const flakyTest = workflow({
 	db: db({
@@ -22,13 +24,16 @@ const flakyTest = workflow({
 			await db.execute("CREATE TABLE IF NOT EXISTS report (id INTEGER PRIMARY KEY CHECK (id = 1), text TEXT)");
 		},
 	}),
+	// docs:start steps
 	run: async (ctx) => {
 		await ctx.step({
 			name: "first-run",
 			timeout: 10 * 60_000,
+			// A retry after a timeout sends the same requestId, so it waits for the same run.
+			retryOnTimeout: true,
 			run: async (step) => {
+				// One agent per workflow run, keyed by the workflow's Actor id.
 				const fixer = step.client<Agents>().agent.getOrCreate([step.actorId]);
-				// A retried attempt sends the same requestId, so it waits for the first attempt's run.
 				await fixer.prompt("Clone https://github.com/acme/app, run its test suite, and note any failing tests.", {
 					requestId: `${step.actorId}:first-run`,
 				});
@@ -40,6 +45,7 @@ const flakyTest = workflow({
 		await ctx.step({
 			name: "second-run",
 			timeout: 10 * 60_000,
+			retryOnTimeout: true,
 			run: async (step) => {
 				const fixer = step.client<Agents>().agent.getOrCreate([step.actorId]);
 				const result = await fixer.prompt("Run the suite again. Which failures happened both times?", {
@@ -50,12 +56,15 @@ const flakyTest = workflow({
 			},
 		});
 	},
+	// docs:end steps
+	// docs:start report
 	actions: {
 		getReport: async (c) => {
 			const [report] = await c.db.execute<{ text: string | null }>("SELECT text FROM report WHERE id = 1");
 			return report?.text ?? null;
 		},
 	},
+	// docs:end report
 });
 
 export const registry = setup({ use: { agent, flakyTest } });

@@ -3,72 +3,114 @@ title: "Hand a Task to a Subagent"
 description: "Let an agent hand a focused task to a subagent, in the same agent or in a specialist agent with its own tools."
 ---
 
-A subagent is a helper that a lead agent hands one focused task to. It starts with a fresh context, and only its answer comes back to the lead. A tool on the lead starts it in one of two places:
+<Diagram
+  id="subagents"
+  label="Your app prompts the support agent for a ticket. The support agent's ask_specialist tool sends one question to either the orders specialist, which has the get_order tool, or the engineering specialist, which runs code in its own E2B sandbox. The tool waits for the specialist's answer and returns it as the tool result. The numbers show the order of the calls. There is one support agent per ticket and one specialist per question."
+  stackLabel="One per ticket or question"
+  nodes={[
+    { id: "app", x: 20, y: 85, w: 140, title: "Your app", subtitle: "opens a ticket" },
+    { id: "support", x: 250, y: 85, w: 180, product: "agents", stack: true, title: "`support`", subtitle: "`ask_specialist` tool" },
+    { id: "orders", x: 600, y: 20, w: 190, product: "agents", stack: true, title: "`orders`", subtitle: "`get_order` tool" },
+    { id: "engineering", x: 600, y: 150, w: 190, product: "agents", stack: true, title: "`engineering`", subtitle: "own E2B sandbox" },
+  ]}
+  edges={[
+    { from: "app", to: "support", label: "`prompt`", step: 1 },
+    { from: "support", to: "orders", label: "question", labelAt: [543, 42], labelAnchor: "start", step: 2 },
+    { from: "support", to: "engineering", label: "question", labelAt: [543, 172], labelAnchor: "start", step: 2 },
+  ]}
+  notes={[{ x: 250, y: 190, text: "The answer comes back", anchor: "start" }, { x: 250, y: 208, text: "as the tool result.", anchor: "start" }]}
+/>
 
-- **A child conversation in the same agent.** The tool creates a conversation that it owns, in the lead's own Actor, and parks until the child's submission settles.
-- **A separate agent.** The tool calls a specialist `pi()` Actor by key and waits for its answer.
+A subagent is a helper that a lead agent hands one focused task to. It starts with a fresh context, and only its answer comes back to the lead. Here a support agent asks specialist agents, each with only the tools for its job.
 
-## Which to use
+## Quick start
 
-| | Child conversation | Separate agent |
-| --- | --- | --- |
-| Runs in | The lead's Actor | Its own Actor |
-| While it works | The tool call parks. The child runs in the lead's Actor, which can sleep once the child parks too. | The tool call holds the lead's process until the answer comes back. |
-| Sandbox, model, and tools | The lead's sandbox and credentials. A copy of the lead's model and tools, which the tool can change among those the lead's Actor has. | Its own sandbox, model, tools, and credentials. |
-| Cancel | Aborting the lead's run aborts the child. | The tool aborts the specialist's run itself. |
-| Scale | Shares the lead's Actor. | Scales and sleeps on its own. Other agents and your app can call it too. |
+<Steps>
 
-Use a child conversation when the subagent works in the lead's environment and only needs a fresh context. Use a separate agent when the specialist needs its own sandbox, tools, or credentials, or when other code calls it too.
+<Step title="Install">
 
-## A child conversation in the same agent
+```sh
+npm add @rivet-dev/pi @rivet-dev/sandbox-adapter @earendil-works/pi-durable @earendil-works/pi-schema rivetkit e2b
+```
 
-The `subagent` tool runs each task in a child conversation of the lead's agent:
+</Step>
+
+<Step title="Define the specialists">
+
+Each specialist is its own `pi()` agent:
+
+<CodeSnippet file="examples/docs/subagents/specialists.ts" title="specialists.ts" highlight="specialists" />
+
+- `orders` has only `get_order`, from [Custom Tools](/docs/actors/agents/custom-tools). It's in `get-order.ts`.
+- `engineering` has `CodingTools` in its own E2B sandbox, so it can read and run code without touching your node.
+- The support agent has neither. It only decides who to ask.
+
+</Step>
+
+<Step title="Write the hand-off tool">
+
+The `ask_specialist` tool sends one question to a new specialist and waits for its answer:
+
+<CodeSnippet file="examples/docs/subagents/specialists.ts" title="specialists.ts" highlight="tool" />
+
+- The model picks the specialist and writes the question. The question has to carry everything the specialist needs, because the specialist can't see the lead's conversation.
+- Each question goes to a new specialist with an empty conversation, keyed by an id that `api.memo` saves with the tool call.
+- If the lead's run is cancelled, the tool cancels the specialist's run too.
+
+</Step>
+
+<Step title="Register the agents">
+
+<CodeSnippet file="examples/docs/subagents/server.ts" title="server.ts" />
+
+</Step>
+
+<Step title="Try it">
+
+<CodeSnippet file="examples/docs/subagents/client.ts" title="client.ts" />
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...
+export OPENAI_API_KEY=sk-...
+export ORDERS_API_TOKEN=...
+export E2B_API_KEY=e2b_...
+npx tsx server.ts
+```
+
+Then run `npx tsx client.ts` in another terminal.
+
+</Step>
+
+</Steps>
+
+## Run the subagent inside the lead
+
+When the subagent only needs a fresh context, not its own tools or sandbox, run it as a child conversation in the lead's own Actor:
 
 <CodeSnippet file="examples/docs/subagents/child.ts" title="server.ts" />
 
-- The child starts as a copy of the lead's agent: its model, tools, and instructions. It uses the lead's sandbox. `configure` gives it a cheaper model and removes `subagent`, so the child can't start subagents of its own.
-- The tool call owns the child. If the lead's run is aborted, Pi aborts the child too, and the lead's conversation stays busy until the child is idle.
-- The tool submits the task with `notify`, then returns `{ kind: "sleep", signals }` to park the call. When the child's submission settles, Pi signals the call with `SubmissionSettled`. Pi runs the tool again, and `api.readSignal` returns the child's settled submission.
-- A parked call holds no process. When every task is parked, the child's included, for example while the child waits for a [webhook](/agents/docs#wait-for-a-webhook), the agent can sleep.
-- The tool has `replay: "safe"`. If the process stops before the call parks or after it wakes, Pi runs the tool again, and it finds the same child with `scanConversations` and the same submission by its `requestId`. A restart while the call is parked runs no tool code. See Pi Durable's <a href="https://github.com/earendil-works/pi/blob/main/packages/durable/README.md#tools-that-park" target="_blank" rel="noopener noreferrer">tools that park</a>.
+- The child starts as a copy of the lead's agent. `configure` gives it a cheaper model and removes `subagent`, so it can't start subagents of its own.
+- The tool submits the task with `notify` and parks. A parked call holds no process. Once the child parks too, such as while it waits for a webhook, the Actor can sleep. When the child's submission settles, Pi runs the tool again, and `api.readSignal` returns the answer.
+- The call owns the child. Aborting the lead's run aborts the child, and the lead stays busy until the child is idle.
 
-## A separate agent per specialist
+| | Separate agent | Child conversation |
+| --- | --- | --- |
+| Runs in | Its own Actor | The lead's Actor |
+| While it works | The tool call holds the lead's process. | The tool call parks. |
+| Model, tools, sandbox | Its own. Other agents and your app can call it too. | A copy of the lead's, which the tool can narrow. |
+| Cancel | The tool aborts the specialist's run. | Aborting the lead aborts the child. |
 
-Each specialist is its own `pi()` Actor with only the tools for its job. The support agent's `ask_specialist` tool calls one by key:
+## Details and gotchas
 
-<div style="overflow-x:auto">
-<svg viewBox="0 0 580 200" role="img" aria-label="The support agent&#x27;s ask_specialist tool sends a question to either the orders specialist, which has the get_order tool, or the engineering specialist, which has a sandbox. The specialist&#x27;s answer comes back as the tool result." style="width:100%;min-width:520px;max-width:580px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
-  <defs>
-    <marker id="subagents-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
-  </defs>
-  <rect x="20" y="72" width="170" height="56" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
-  <rect x="340" y="30" width="220" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
-  <rect x="340" y="122" width="220" height="48" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
-  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
-    <path d="M191 100 L270 100 L270 54 L338 54" marker-end="url(#subagents-arrow)"/>
-    <path d="M270 100 L270 146 L338 146" marker-end="url(#subagents-arrow)"/>
-  </g>
-  <text x="105" y="97" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Support agent</text>
-  <text x="105" y="114" text-anchor="middle" font-size="12" fill="#56524a">ask_specialist tool</text>
-  <text x="450" y="51" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Orders specialist</text>
-  <text x="450" y="68" text-anchor="middle" font-size="12" fill="#56524a">get_order tool</text>
-  <text x="450" y="143" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Engineering specialist</text>
-  <text x="450" y="160" text-anchor="middle" font-size="12" fill="#56524a">sandbox</text>
-  <text x="230" y="92" text-anchor="middle" font-size="12" fill="#56524a">question</text>
-</svg>
-</div>
+- **A crash doesn't ask twice.** Both tools set `replay: "safe"`, so Pi runs them again after a crash. The separate-agent tool reruns with the same memoized id as the `requestId` and waits for the run in progress. The child tool finds the same child with `scanConversations` and the same submission by its `requestId`. A restart while a call is parked runs no tool code. See [Resuming a run](/docs/actors/agents/durability#resuming-a-run).
+- **`prompt` waits up to ten minutes.** A specialist that takes longer keeps working, but `agent.prompt` rejects and the tool call fails. Keep questions small, or use a child conversation, which parks instead of waiting on an action.
+- **An unanswered specialist is an error result.** The tool returns `isError: true` with Pi's reason, and the lead's model decides what to do next.
+- **Specialists are kept.** Each question creates a specialist Actor that sleeps once it answers and keeps its conversation. Key specialists by something stable, such as the ticket id, to reuse one across questions.
+- **The lead stays awake while it waits** on a separate agent, because the tool awaits `agent.prompt`. To hand work off without waiting, see [Agent-to-Agent Messages](/guides/agent-to-agent).
 
-<CodeGroup>
-<CodeSnippet file="examples/docs/subagents/server.ts" title="server.ts" />
-<CodeSnippet file="examples/docs/subagents/specialists.ts" title="specialists.ts" />
-<CodeSnippet file="examples/docs/subagents/client.ts" title="client.ts" />
-</CodeGroup>
+## Related
 
-The `get_order` tool in `get-order.ts` is the one from [Custom Tools](/guides/agent-custom-tools).
-
-- The model picks the specialist and writes the question. The question has to carry everything the specialist needs, because the specialist can't see the lead's conversation.
-- Each specialist has only the tools for its job: `orders` has `get_order`, and `engineering` has a sandbox to read and run code. The support agent has neither.
-- Each question goes to a new specialist with an empty conversation. The tool keys it by an id that `api.memo` saves with the tool call.
-- The tool has `replay: "safe"`, so Pi runs it again after a crash. The rerun gets the same id and passes it as the `requestId`, so it waits for the run already in progress instead of asking again.
-- If the lead's run is cancelled, the tool cancels the specialist's run too.
-- The tool awaits `agent.prompt`, so it holds the lead's process, and the lead stays awake until the specialist answers. To hand work off without waiting, see [Agent-to-Agent Messages](/guides/agent-to-agent).
+- [Multi-Agent Systems](/guides/multi-agent-system): fan out to many specialists in parallel.
+- [Agent-to-Agent Messages](/guides/agent-to-agent): send work without waiting for the answer.
+- [Design Patterns](/docs/actors/agents/design-patterns#lead-agent-with-subagents): when to split work across agents.
+- [Pi](/docs/actors/durable-agents): the `pi()` agent and its actions.
