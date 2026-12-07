@@ -11,6 +11,7 @@ extensions.install(CodingTools);
 const agent = pi({
 	model: "anthropic/claude-opus-5-5",
 	registry: extensions,
+	// Freestyle: `npm add freestyle` and set FREESTYLE_API_KEY.
 	sandbox: freestyleProvider({
 		create: {
 			snapshotId: "freestyle/ubuntu-sm",

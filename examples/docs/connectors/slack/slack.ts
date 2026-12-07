@@ -1,12 +1,8 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { WebClient } from "@slack/web-api";
 import { Hono } from "hono";
 import { createClient } from "rivetkit/client";
 import type { registry } from "./server";
 
-export type SlackThread = { eventId: string; channel: string; threadTs: string; text: string };
-
-const web = new WebClient(process.env.SLACK_BOT_TOKEN);
 const client = createClient<typeof registry>();
 
 export const slack = new Hono();
@@ -20,25 +16,20 @@ slack.post("/events", async (c) => {
 
 	const payload = JSON.parse(body);
 	if (payload.type === "url_verification") return c.json({ challenge: payload.challenge });
-	if (c.req.header("x-slack-retry-num")) return c.body(null, 200);
 
 	const event = payload.event;
 	if (payload.type === "event_callback" && event?.type === "app_mention") {
+		// A mention outside a thread starts a thread under itself.
 		const threadTs = event.thread_ts ?? event.ts;
 		const agent = client.agent.getOrCreate([payload.team_id, event.channel, threadTs]);
-		await agent.receive({ eventId: payload.event_id, channel: event.channel, threadTs, text: event.text });
+		// Returns without waiting for the answer. Slack retries an event with the
+		// same event_id, and the requestId makes the retry a no-op.
+		await agent.submit(event.text, { requestId: payload.event_id });
 	}
 	return c.body(null, 200);
 });
 
-export async function postReply(thread: SlackThread, reply: string | undefined) {
-	await web.chat.postMessage({
-		channel: thread.channel,
-		thread_ts: thread.threadTs,
-		text: reply || "I finished without a reply.",
-	});
-}
-
+// Slack signs "v0:<timestamp>:<body>" with the app's signing secret.
 function verifySlackSignature(body: string, timestamp: string, signature: string): boolean {
 	if (Math.abs(Date.now() / 1000 - Number(timestamp)) > 60 * 5) return false;
 	const secret = process.env.SLACK_SIGNING_SECRET ?? "";

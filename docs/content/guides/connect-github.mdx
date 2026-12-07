@@ -1,31 +1,26 @@
 ---
 title: "Connect an Agent to GitHub"
-description: "Mention an agent in a GitHub issue or pull request comment."
+description: "Talk to an agent by mentioning it in an issue or pull request comment."
 ---
 
-<div style="overflow-x:auto">
-<svg viewBox="0 0 640 220" role="img" aria-label="GitHub sends a webhook to the /github/webhook route. The route calls receive on the agent for the conversation and returns. The agent schedules its reply, runs the prompt, and posts the answer back to GitHub." style="width:100%;min-width:520px;max-width:640px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
-  <defs>
-    <marker id="connector-github-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
-  </defs>
-  <rect x="20" y="50" width="130" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
-  <rect x="230" y="50" width="160" height="52" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
-  <rect x="470" y="50" width="150" height="52" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
-  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
-    <path d="M151 76 L228 76" marker-end="url(#connector-github-arrow)"/>
-    <path d="M391 76 L468 76" marker-end="url(#connector-github-arrow)"/>
-    <path d="M545 103 L545 170 L85 170 L85 104" marker-end="url(#connector-github-arrow)"/>
-  </g>
-  <text x="85" y="81" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">GitHub</text>
-  <text x="310" y="73" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Route</text>
-  <text x="310" y="90" text-anchor="middle" font-size="12" fill="#56524a">/github/webhook</text>
-  <text x="545" y="73" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent Actor</text>
-  <text x="545" y="90" text-anchor="middle" font-size="12" fill="#56524a">receive, reply</text>
-  <text x="189.5" y="69" text-anchor="middle" font-size="12" fill="#56524a">webhook</text>
-  <text x="429.5" y="69" text-anchor="middle" font-size="12" fill="#56524a">receive()</text>
-  <text x="330" y="190" text-anchor="middle" font-size="12" fill="#56524a">issues.createComment</text>
-</svg>
-</div>
+<Diagram
+  id="connect-github"
+  label="GitHub posts each issue_comment event to the /github/webhook route of your HTTP server. The route verifies the signature and, for a new comment that mentions the bot, calls submit on the agent for that issue or pull request, then returns. When the agent answers, onAnswer posts the reply as a comment through the GitHub REST API. The numbers show the order of the calls. There is one agent per issue or pull request."
+  stackLabel="One per issue or pull request"
+  nodes={[
+    { id: "github", x: 20, y: 40, w: 150, title: "GitHub", subtitle: "repository webhook" },
+    { id: "server", kind: "group", x: 320, y: 18, w: 190, h: 84, title: "HTTP server" },
+    { id: "route", kind: "slot", x: 335, y: 52, w: 160, h: 36, title: "`/github/webhook`" },
+    { id: "agent", x: 640, y: 40, product: "agents", stack: true, title: "`agent`", subtitle: "Pi agent" },
+  ]}
+  edges={[
+    { from: "github", to: "route", label: "`issue_comment`", step: 1 },
+    { from: "route", to: "agent", label: "`submit`", step: 2 },
+    { from: "agent", to: "github", fromSide: "bottom", toSide: "bottom", via: [[725, 150], [95, 150]], label: "`onAnswer` comments on the issue", step: 3 },
+  ]}
+/>
+
+Each issue and pull request gets its own agent. Mention the bot in a comment, and every later mention in the same conversation continues it.
 
 ## Quickstart
 
@@ -33,39 +28,61 @@ description: "Mention an agent in a GitHub issue or pull request comment."
 
 <Step title="Create a bot account and token">
 
-Create a GitHub account for the agent, or use your own, and a <a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener noreferrer">fine-grained personal access token</a> for the repository with the **Issues** permission set to read and write. It covers comments on pull requests too.
-
-</Step>
-
-<Step title="Add the route">
-
-```sh
-npm add @rivet-dev/pi rivetkit hono @octokit/rest @octokit/webhooks-methods
-```
-
-<CodeGroup workspace>
-<CodeSnippet file="examples/docs/connectors/github/server.ts" title="server.ts" />
-<CodeSnippet file="examples/docs/connectors/github/github.ts" title="github.ts" />
-</CodeGroup>
-
-Run the server with any runtime that serves a fetch handler, for example `npx srvx --import tsx server.ts`. See [HTTP Server](/actors/docs/http-server).
+Create a GitHub account for the agent, or use your own. Create a <a href="https://github.com/settings/personal-access-tokens" target="_blank" rel="noopener noreferrer">fine-grained personal access token</a> for the repository with **Issues** and **Pull requests** set to read and write. Pick a webhook secret, such as the output of `openssl rand -hex 32`.
 
 </Step>
 
 <Step title="Set the environment">
 
 ```sh
-GITHUB_WEBHOOK_SECRET=...
-GITHUB_TOKEN=github_pat_...
-GITHUB_BOT_LOGIN=my-agent
-ANTHROPIC_API_KEY=sk-ant-...
+npm add @rivet-dev/pi rivetkit hono @hono/node-server @octokit/rest @octokit/webhooks-methods
 ```
+
+```sh title=".env"
+GITHUB_WEBHOOK_SECRET=...     # verifies that deliveries come from GitHub
+GITHUB_TOKEN=github_pat_...   # posts replies as the bot account
+GITHUB_BOT_LOGIN=my-agent     # comments that mention @my-agent start a reply
+ANTHROPIC_API_KEY=sk-ant-...  # the agent's model key
+```
+
+To use another provider, change `model` and set its key instead. See [Models](/docs/actors/agents/models#model-access).
+
+</Step>
+
+<Step title="Define the agent">
+
+<CodeSnippet file="examples/docs/connectors/github/agent.ts" title="agent.ts" />
+
+The agent's key is the repository and issue number, so `onAnswer` knows where to comment without the route passing it along. See [Deliver answers](/docs/actors/agents/conversations#deliver-answers).
+
+</Step>
+
+<Step title="Reply with a comment">
+
+<CodeSnippet file="examples/docs/connectors/github/reply.ts" title="reply.ts" />
+
+</Step>
+
+<Step title="Route webhooks to the agent">
+
+<CodeGroup workspace>
+<CodeSnippet file="examples/docs/connectors/github/github.ts" title="github.ts" />
+<CodeSnippet file="examples/docs/connectors/github/server.ts" title="server.ts" />
+</CodeGroup>
+
+Run it with `npx tsx server.ts`. See [HTTP Server](/docs/actors/http-server) for running it in production.
 
 </Step>
 
 <Step title="Add the webhook">
 
-In the repository's **Settings > Webhooks**, add a webhook with the payload URL `https://<your-worker>/github/webhook`, content type `application/json`, your secret, and the **Issue comments** event. Comment `@my-agent` on an issue or pull request.
+In the repository's **Settings > Webhooks**, add a webhook with the payload URL `https://<your-host>/github/webhook`, content type `application/json`, and your secret. Choose **Let me select individual events** and select **Issue comments**.
+
+Comment `@my-agent` on an issue or pull request.
+
+<Note>
+To test locally, run `ngrok http 3000` and use the ngrok URL as `https://<your-host>`.
+</Note>
 
 </Step>
 
@@ -73,24 +90,12 @@ In the repository's **Settings > Webhooks**, add a webhook with the payload URL 
 
 ## How it works
 
-- The route verifies GitHub's `X-Hub-Signature-256` signature against the raw body.
-- Each issue or pull request gets its own agent, keyed by owner, repository, and number. Every mention in the thread continues the same conversation.
-- The route only answers new comments that mention the bot, and never the bot's own comments, so replies do not loop.
-- GitHub times out a delivery after ten seconds, so the route only hands the comment to the agent's `receive` action and returns. The `receive` action schedules `reply`, which prompts the agent and posts the answer as a comment with Octokit. The schedule is saved with the agent, so the reply still runs if the request that delivered the message goes away.
-- A message that arrives while the agent is answering waits as a follow-up, and gets its own reply when its run ends.
-- The prompt's `requestId` is the comment's id, so a redelivered webhook runs the agent only once.
+**Signatures.** GitHub signs the raw body with your secret and sends it as `X-Hub-Signature-256`. The route verifies it before parsing. The content type must be `application/json`, because the route parses the body as JSON.
 
-## Configure
+**Retries.** GitHub waits ten seconds for a response, and `submit` returns long before that. GitHub doesn't retry a failed delivery. Redeliver it from the webhook's **Recent Deliveries** tab. A redelivery has the same comment id, which the route passes as the `requestId`, so it never runs the agent twice.
 
-| Variable | Purpose |
-| --- | --- |
-| `GITHUB_WEBHOOK_SECRET` | **Required.** Verifies that deliveries come from GitHub. |
-| `GITHUB_TOKEN` | **Required.** Posts replies as the bot account. |
-| `GITHUB_BOT_LOGIN` | **Required.** The bot's username. Comments that mention it start a reply. |
-| `ANTHROPIC_API_KEY` | **Required.** The agent's model key. For another provider, change `model` and set its key instead, such as `OPENAI_API_KEY` or `OPENROUTER_API_KEY`. See [Model access](/agents/docs#model-access). |
+**Loops.** The route answers only new comments that mention the bot, and skips the bot's own comments, so a reply that quotes the mention doesn't trigger another one. Edited comments are ignored.
 
-## Supported events
+**Threads.** Issue and pull request conversations are flat, so one agent holds the whole conversation. A comment sent while the agent is answering waits as a follow-up and gets its own reply. See [Steer, follow up, or cancel](/docs/actors/agents/conversations#steer-follow-up-or-cancel). Inline review comments on a diff arrive as `pull_request_review_comment` events, which this route doesn't handle.
 
-| GitHub event | Webhook path | What the route does |
-| --- | --- | --- |
-| <a href="https://docs.github.com/en/webhooks/webhook-events-and-payloads#issue_comment" target="_blank" rel="noopener noreferrer">`issue_comment`</a>, `created` | `/github/webhook` | Hands the comment to the issue's agent, which replies with a comment. Covers pull request conversations too. |
+**Rate limits.** A token gets 5,000 REST requests an hour. GitHub also limits how fast an account creates content, such as comments, and returns `403` or `429` past it. Octokit doesn't retry these by default. Add `@octokit/plugin-throttling` if the bot answers many mentions at once, or use a GitHub App for higher limits.

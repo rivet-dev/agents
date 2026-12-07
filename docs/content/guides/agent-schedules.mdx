@@ -3,38 +3,117 @@ title: "Run an Agent on a Schedule"
 description: "Wake agents on a schedule to run work while nobody is watching."
 ---
 
-Actor schedules wake an agent to run a prompt on a timer.
+<Diagram
+  id="agent-schedules"
+  label="A cron schedule on the agent calls its prompt action every day at 9:00 UTC. The agent runs the test suite through tool calls in its E2B sandbox. Its check_back_later tool can add a one-shot schedule that prompts it again later. Your app reads the latest summary from the agent's conversation. The numbers show the order of the calls. There is one agent per repository, and it sleeps between runs."
+  stackLabel="One per repository"
+  nodes={[
+    { id: "schedule", x: 20, y: 40, w: 150, title: "Schedules", subtitle: "cron and one-shot" },
+    { id: "agent", x: 340, y: 40, w: 180, product: "agents", stack: true, title: "`agent`", subtitle: "sleeps between runs" },
+    { id: "sandbox", x: 660, y: 40, w: 130, title: "E2B", subtitle: "sandbox" },
+    { id: "app", x: 340, y: 220, w: 180, title: "Your app", subtitle: "reads the summary" },
+  ]}
+  edges={[
+    { from: "schedule", to: "agent", fromOffset: -12, toOffset: -12, label: "`prompt`", step: 1 },
+    { from: "agent", to: "sandbox", label: "tool calls", step: 2 },
+    { from: "agent", to: "schedule", fromOffset: 12, toOffset: 12, label: "`check_back_later`", labelAt: [255, 100] },
+    { from: "app", to: "agent", label: "`conversation.context`", step: 3 },
+  ]}
+/>
 
-<div style="overflow-x:auto">
-<svg viewBox="0 0 640 170" role="img" aria-label="An Actor cron schedule wakes the agent every day at 9:00 and calls prompt. The agent runs the test suite in its sandbox." style="width:100%;min-width:520px;max-width:640px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
-  <defs>
-    <marker id="schedules-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
-  </defs>
-  <rect x="20" y="50" width="150" height="56" rx="7" fill="#ffffff" stroke="#1b1916" stroke-width="1.4"/>
-  <rect x="250" y="50" width="150" height="56" rx="7" fill="#c7e4fb" stroke="#3d9df3" stroke-width="2"/>
-  <rect x="480" y="50" width="140" height="56" rx="7" fill="#fecaca" stroke="#ef4444" stroke-width="2"/>
-  <g stroke="rgb(var(--site-ink, 27 25 22))" stroke-width="1.4" fill="none">
-    <path d="M171 78 L248 78" marker-end="url(#schedules-arrow)"/>
-    <path d="M401 78 L478 78" marker-end="url(#schedules-arrow)"/>
-  </g>
-  <text x="95" y="75" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Cron</text>
-  <text x="95" y="92" text-anchor="middle" font-size="12" fill="#56524a">0 9 * * *</text>
-  <text x="325" y="83" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Agent Actor</text>
-  <text x="550" y="83" text-anchor="middle" font-size="14" font-weight="600" fill="#1b1916">Sandbox</text>
-  <text x="209.5" y="71" text-anchor="middle" font-size="12" fill="#56524a">prompt</text>
-  <text x="439.5" y="71" text-anchor="middle" font-size="12" fill="#56524a">tool calls</text>
-  <text x="325" y="132" text-anchor="middle" font-size="12" fill="#56524a">sleeps between runs</text>
-</svg>
-</div>
+An agent can wake itself on a timer, do its work in a sandbox, and go back to sleep. Here an agent runs a repository's test suite every morning and summarizes the failures, and it can schedule its own follow-up when something isn't finished yet.
 
-<CodeGroup>
-<CodeSnippet file="examples/docs/schedules/server.ts" title="server.ts" />
-<CodeSnippet file="examples/docs/schedules/client.ts" title="client.ts" />
-</CodeGroup>
+## Quick start
 
-- The cron calls the agent's `prompt` action every day at 9:00 UTC. The `onCreate` hook sets it once, when the agent is first created.
-- For a single run later, use `c.schedule.after(ms, "prompt", text)` or `c.schedule.at(time, "prompt", text)`.
-- Every run continues the same conversation. The client reads the latest summary from the conversation with `conversation.context`.
-- The agent sleeps between runs, and its sandbox is suspended while it sleeps.
+<Steps>
 
-See [Schedules](/actors/docs/schedule) for cron expressions, time zones, and history.
+<Step title="Install">
+
+```sh
+npm add @rivet-dev/pi @rivet-dev/sandbox-adapter @earendil-works/pi-durable @earendil-works/pi-schema rivetkit e2b
+```
+
+</Step>
+
+<Step title="Set the schedule">
+
+The agent sets a cron job when it is created. The job calls the agent's own `prompt` action:
+
+<CodeSnippet file="examples/docs/schedules/server.ts" title="server.ts" highlight="cron" />
+
+- `onCreate` runs once, when the agent is first created. The agent is keyed by repository, so `c.key` tells it which one to test.
+- The cron calls `prompt` every day at 9:00 UTC. Pass `timezone` to `c.cron.set` for another time zone.
+- `CodingTools` run in the agent's E2B sandbox, never on your node.
+
+</Step>
+
+<Step title="Let the agent schedule a follow-up">
+
+A tool with the Actor's context can add a one-shot schedule, so the agent decides when to look again:
+
+<CodeSnippet file="examples/docs/schedules/server.ts" title="server.ts" highlight="follow-up" />
+
+- `c.schedule.after(ms, "prompt", note)` runs `prompt` once, later. Use `c.schedule.at(timestamp, ...)` for a set time.
+- The tool returns right away. The agent finishes its run and sleeps until the follow-up is due.
+
+</Step>
+
+<Step title="Create the agent">
+
+The first call on the agent's key creates it, and `onCreate` sets the cron:
+
+<CodeSnippet file="examples/docs/schedules/client.ts" title="client.ts" region="create" />
+
+</Step>
+
+<Step title="Read the summary">
+
+Every run continues the same conversation, so the latest summary is its last message:
+
+<CodeSnippet file="examples/docs/schedules/client.ts" title="client.ts" region="summary" />
+
+To push each summary somewhere instead, such as a chat channel, use [`onAnswer`](/docs/actors/agents/conversations#deliver-answers).
+
+</Step>
+
+<Step title="Try it">
+
+Set your keys and start the server:
+
+```sh
+export ANTHROPIC_API_KEY=sk-ant-...
+export E2B_API_KEY=e2b_...
+npx tsx server.ts
+```
+
+In another terminal, create the agent and read its summary:
+
+```sh
+npx tsx client.ts
+```
+
+The first run starts at 9:00 UTC. To run it now, call `prompt` yourself. The cron calls the same action:
+
+<CodeSnippet file="examples/docs/schedules/run-now.ts" title="run-now.ts" />
+
+</Step>
+
+</Steps>
+
+## Details and gotchas
+
+- **The agent sleeps between runs.** Rivet wakes it when a schedule is due, whether that is in minutes or months. While it sleeps, its sandbox is suspended. See [Sleep](/docs/actors/agents/durability#sleep).
+- **A crash doesn't lose the run.** Pi saves each step to the agent's SQLite database, and the run resumes from the step it reached. See [Resuming a run](/docs/actors/agents/durability#resuming-a-run).
+- **`prompt` waits up to ten minutes.** A longer run keeps going until it answers, but the scheduled call times out and the cron's run history records an error. Read it with `c.cron.history`.
+- **Runs don't overlap.** If a cron run is still going when the next one is due, the next one is skipped. A one-shot follow-up that fires during a run waits as a follow-up message and runs next.
+- **A failed run is not retried.** The cron runs again at its next normal time. See [Execution behavior](/docs/actors/schedule#execution-behavior).
+- **Don't put a fixed `requestId` in the cron's arguments.** The arguments are the same on every run, and a repeated `requestId` returns the first run's submission instead of starting a new run.
+- **`onCreate` runs once per agent.** Changing the expression in code doesn't change agents that already exist. Call `c.cron.set` with the same `name` from an action to update them.
+- **The conversation grows with every run.** When the context fills up, the agent summarizes older messages and keeps going. See [Compaction](/docs/actors/agents/conversations#compaction).
+
+## Related
+
+- [Schedules & Cron](/docs/actors/schedule): cron expressions, time zones, intervals, and run history.
+- [Run an Agent as a Workflow Step](/guides/agent-workflows): fixed steps with retries and durable waits.
+- [Give an Agent a Sandbox](/guides/agent-sandboxes): the sandbox the agent's tools run in.
+- [Pi](/docs/actors/durable-agents): the `pi()` agent and its actions.

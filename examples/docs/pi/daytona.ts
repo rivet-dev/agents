@@ -11,6 +11,7 @@ extensions.install(CodingTools);
 const agent = pi({
 	model: "anthropic/claude-opus-5-5",
 	registry: extensions,
+	// Daytona: `npm add @daytonaio/sdk` and set DAYTONA_API_KEY.
 	sandbox: daytonaProvider(),
 });
 

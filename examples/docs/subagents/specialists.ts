@@ -7,6 +7,7 @@ import type { Registry } from "rivetkit";
 import { createClient } from "rivetkit/client";
 import { getOrder } from "./get-order";
 
+// docs:start specialists
 const orderTools = createRegistry();
 orderTools.install(defineExtension({ name: "orders", tools: [getOrder] }));
 
@@ -16,7 +17,9 @@ const codingTools = createRegistry();
 codingTools.install(CodingTools);
 
 export const engineering = pi({ model: "anthropic/claude-opus-5-5", registry: codingTools, sandbox: e2bProvider() });
+// docs:end specialists
 
+// docs:start tool
 export const askSpecialist = defineTool({
 	name: "ask_specialist",
 	description:
@@ -41,5 +44,6 @@ export const askSpecialist = defineTool({
 		return { output: [{ type: "text", text: answer }], details: { specialist } };
 	},
 });
+// docs:end tool
 
 const client = createClient<Registry<{ orders: typeof orders; engineering: typeof engineering }>>();
