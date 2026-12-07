@@ -7,10 +7,6 @@ import { Hosting } from "@/components/docs/Hosting";
 
 `@rivet-dev/pi` runs <a href="https://earendil.com/posts/pi-durable/" target="_blank" rel="noopener noreferrer">Pi Durable</a>, Earendil's durable agent harness, inside a [Rivet Actor](/actors/docs). You define the agent once, and every key you call it with gets its own Actor, conversations, and files. Pi Durable saves every conversation, model call, tool call, and task as it happens.
 
-<Note>
-<a href="https://github.com/earendil-works/pi/tree/main/packages/durable" target="_blank" rel="noopener noreferrer">Pi Durable</a> is still in beta, so expect its API to change between releases.
-</Note>
-
 <svg viewBox="0 0 472 330" role="img" aria-label="Your backend runs three agents. Each agent sends its tool calls to its own sandbox, which holds the shell and files." style="width:100%;max-width:472px;height:auto;display:block;margin:2.5rem auto;font-family:system-ui,sans-serif">
   <defs>
     <marker id="overview-harness-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="rgb(var(--site-ink, 27 25 22))"/></marker>
