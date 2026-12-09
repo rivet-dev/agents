@@ -1,0 +1,341 @@
+import {
+	AmberApiError,
+	AmberClient,
+	AmberNotFoundError,
+	ExecResult,
+} from "@amber-sandbox/sdk";
+import { afterAll, beforeAll, describe, expect, test, vi } from "vitest";
+import { type AmberProviderOptions, amberProvider } from "../src/amber.js";
+import type { Sandbox, SandboxActorContext } from "../src/index.js";
+
+const context: SandboxActorContext = {
+	actorId: "amber-provider-test",
+	client: () => undefined,
+};
+
+const notFound = () =>
+	new AmberNotFoundError({ status: 404, code: "not_found", message: "gone" });
+
+/** Records the calls the provider makes. A sandbox's commands answer from `answer`. */
+class FakeAmber {
+	boxes = new Map<string, Record<string, unknown>>();
+	calls: unknown[][] = [];
+	createError: Error | undefined;
+	placeBeforeError = false;
+	answer = (_argv: string[]) => new ExecResult({ exitCode: 0 });
+	runs = new Map<string, (result: ExecResult) => void>();
+
+	client() {
+		return this as unknown as AmberClient;
+	}
+
+	async create(options: Record<string, unknown>) {
+		this.calls.push(["create", options]);
+		const id = `box_${this.boxes.size + 1}`;
+		if (this.createError && !this.placeBeforeError) throw this.createError;
+		this.boxes.set(id, options);
+		if (this.createError) throw this.createError;
+		return { id };
+	}
+
+	async list(options: { labels: Record<string, string> }) {
+		return [...this.boxes]
+			.filter(([, box]) =>
+				Object.entries(options.labels).every(
+					([key, value]) =>
+						(box.labels as Record<string, string>)[key] === value,
+				),
+			)
+			.map(([id]) => ({ id, state: "running" }));
+	}
+
+	async delete(id: string) {
+		this.calls.push(["delete", id]);
+		if (!this.boxes.delete(id)) throw notFound();
+	}
+
+	async extendLease(id: string, ttl: number | null) {
+		this.calls.push(["lease", id, ttl]);
+		if (!this.boxes.has(id)) throw notFound();
+	}
+
+	attachSandbox(id: string) {
+		const fake = this;
+		return {
+			id,
+			async exec(argv: string[], options: Record<string, unknown>) {
+				fake.calls.push(["exec", argv, options]);
+				return fake.answer(argv);
+			},
+			async execDetached(argv: string[], options: Record<string, unknown>) {
+				fake.calls.push(["execDetached", argv, options]);
+				return { runId: "run_1", sandboxId: id, raw: {} };
+			},
+			attach(runId: string) {
+				return new Promise<ExecResult>((resolve) =>
+					fake.runs.set(runId, resolve),
+				);
+			},
+			async stop(runId: string) {
+				fake.calls.push(["stop", runId]);
+				const result = new ExecResult({
+					exitCode: null,
+					signal: 9,
+					stopped: true,
+				});
+				fake.runs.get(runId)?.(result);
+				return result;
+			},
+		};
+	}
+}
+
+async function connected(fake: FakeAmber, options: AmberProviderOptions = {}) {
+	const provider = amberProvider({ client: fake.client(), ...options });
+	const id = await provider.create(context);
+	const sandbox = await provider.connect(context, id);
+	if (!sandbox) throw new Error("new sandbox did not connect");
+	return { provider, id, sandbox };
+}
+
+describe("amber provider", () => {
+	test("a new sandbox is labelled, reaches the internet, and holds a lease until the actor connects", async () => {
+		const fake = new FakeAmber();
+		const { id } = await connected(fake, { size: "s" });
+		const [, options] = fake.calls[0] as [string, Record<string, unknown>];
+		const labels = options.labels as Record<string, string>;
+		expect(options).toMatchObject({
+			size: "s",
+			network: "public",
+			ttlSeconds: 3600,
+		});
+		expect(labels.created_by).toBe("rivet");
+		expect(labels.create_id).toMatch(/^[0-9a-f]{16}$/);
+		// Connecting clears the lease, so the sandbox lives until the actor is destroyed.
+		expect(fake.calls[1]).toEqual(["lease", id, null]);
+	});
+
+	test("with ttlSeconds, the lease is set on connect and renewed when more than half spent", async () => {
+		vi.useFakeTimers();
+		try {
+			const fake = new FakeAmber();
+			const { id, sandbox } = await connected(fake, { ttlSeconds: 600 });
+			expect(fake.calls[0]).toMatchObject(["create", { ttlSeconds: 600 }]);
+			expect(fake.calls[1]).toEqual(["lease", id, 600]);
+			vi.advanceTimersByTime(299_000);
+			await sandbox.exists("/tmp");
+			expect(fake.calls.filter(([kind]) => kind === "lease")).toHaveLength(1);
+			vi.advanceTimersByTime(2_000);
+			await sandbox.exists("/tmp");
+			expect(fake.calls.filter(([kind]) => kind === "lease")).toHaveLength(2);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("a create that fails after Amber placed the sandbox deletes it and keeps the error", async () => {
+		const fake = new FakeAmber();
+		fake.createError = new Error("504 after placement");
+		fake.placeBeforeError = true;
+		const provider = amberProvider({ client: fake.client() });
+		await expect(provider.create(context)).rejects.toThrow(
+			"504 after placement",
+		);
+		expect(fake.boxes.size).toBe(0);
+		expect(fake.calls.at(-1)).toEqual(["delete", "box_1"]);
+	});
+
+	test("a sandbox that no longer exists connects as undefined, and destroying it again succeeds", async () => {
+		const fake = new FakeAmber();
+		const { provider, id } = await connected(fake);
+		await provider.destroy?.(context, id);
+		expect(await provider.connect(context, id)).toBeUndefined();
+		await expect(provider.destroy?.(context, id)).resolves.toBeUndefined();
+	});
+
+	test("commands run under /bin/sh as the agent user, and a timeout reports a null exit code", async () => {
+		const fake = new FakeAmber();
+		const { sandbox } = await connected(fake);
+		fake.answer = () =>
+			new ExecResult({
+				exitCode: null,
+				signal: 9,
+				timedOut: true,
+				stdout: Buffer.from("partial\n"),
+			});
+		const result = await sandbox.exec("sleep 5", {
+			cwd: "/work",
+			env: { A: "1" },
+			timeoutMs: 1_000,
+		});
+		expect(result).toEqual({
+			exitCode: null,
+			timedOut: true,
+			stdout: "partial\n",
+			stderr: "",
+		});
+		expect(fake.calls.at(-1)).toMatchObject([
+			"exec",
+			["/bin/sh", "-c", "sleep 5"],
+			{ cwd: "/work", env: { A: "1" }, user: "agent", timeoutMs: 1_000 },
+		]);
+	});
+
+	test("an abort stops the detached run and rejects with aborted", async () => {
+		const fake = new FakeAmber();
+		const { sandbox } = await connected(fake);
+		const controller = new AbortController();
+		const running = sandbox.exec("sleep 300", {
+			cwd: sandbox.cwd,
+			signal: controller.signal,
+		});
+		await vi.waitFor(() => expect(fake.runs.has("run_1")).toBe(true));
+		controller.abort();
+		await expect(running).rejects.toThrow("aborted");
+		expect(fake.calls.at(-1)).toEqual(["stop", "run_1"]);
+		await expect(
+			sandbox.exec("true", { cwd: sandbox.cwd, signal: controller.signal }),
+		).rejects.toThrow("aborted");
+		expect(fake.calls.at(-1)).toEqual(["stop", "run_1"]);
+	});
+
+	test("a missing working directory is named in the error", async () => {
+		const fake = new FakeAmber();
+		const { sandbox } = await connected(fake);
+		fake.answer = () => {
+			throw new AmberApiError({
+				status: 422,
+				code: "not_started",
+				message:
+					"/bin/sh could not be started: No such file or directory (os error 2)",
+			});
+		};
+		await expect(sandbox.exec("pwd", { cwd: "/gone" })).rejects.toThrow(
+			"could not start /bin/sh in /gone: No such file or directory",
+		);
+	});
+});
+
+// Runs against Amber when AMBER_API_KEY is set. Each test sandbox is deleted afterwards.
+describe.skipIf(!process.env.AMBER_API_KEY)("amber provider on Amber", () => {
+	let client: AmberClient;
+	const created: { provider: ReturnType<typeof amberProvider>; id: string }[] =
+		[];
+	let sandbox: Sandbox;
+
+	async function start(options: AmberProviderOptions = {}) {
+		const provider = amberProvider({ client, ...options });
+		const id = await provider.create(context);
+		created.push({ provider, id });
+		const connected = await provider.connect(context, id);
+		if (!connected) throw new Error("new sandbox did not connect");
+		return { provider, id, sandbox: connected };
+	}
+
+	beforeAll(async () => {
+		client = new AmberClient();
+		({ sandbox } = await start());
+	});
+
+	afterAll(async () => {
+		await Promise.all(
+			created.map(({ provider, id }) => provider.destroy?.(context, id)),
+		);
+		client?.close();
+	});
+
+	test("exec returns separate stdout and stderr, the exit code, cwd, and env", async () => {
+		await sandbox.mkdir("/home/agent/sub");
+		const result = await sandbox.exec(
+			'echo "$GREETING"; pwd; echo oops >&2; exit 3',
+			{
+				cwd: "/home/agent/sub",
+				env: { GREETING: "hello" },
+			},
+		);
+		expect(result).toEqual({
+			exitCode: 3,
+			timedOut: false,
+			stdout: "hello\n/home/agent/sub\n",
+			stderr: "oops\n",
+		});
+	});
+
+	test("output streams before the command ends, and aborting kills it", async () => {
+		const controller = new AbortController();
+		const chunks: string[] = [];
+		const running = sandbox.exec(
+			"echo $$ > /tmp/pid; echo started; exec sleep 300",
+			{
+				cwd: sandbox.cwd,
+				signal: controller.signal,
+				onData: (chunk) => chunks.push(Buffer.from(chunk).toString()),
+			},
+		);
+		await vi.waitFor(() => expect(chunks.join("")).toContain("started"), {
+			timeout: 30_000,
+		});
+		controller.abort();
+		await expect(running).rejects.toThrow("aborted");
+		const alive = await sandbox.exec('kill -0 "$(cat /tmp/pid)"', {
+			cwd: sandbox.cwd,
+		});
+		expect(alive.exitCode).not.toBe(0);
+	});
+
+	test("a timeout kills the command and reports it", async () => {
+		const result = await sandbox.exec("echo partial; sleep 30", {
+			cwd: sandbox.cwd,
+			timeoutMs: 1_000,
+			signal: new AbortController().signal,
+		});
+		expect(result).toEqual({
+			exitCode: null,
+			timedOut: true,
+			stdout: "partial\n",
+			stderr: "",
+		});
+	});
+
+	test("files round trip, and a missing file fails", async () => {
+		await sandbox.mkdir("/home/agent/dir/nested");
+		await sandbox.writeFile("/home/agent/dir/a b.txt", "héllo\r\n");
+		await sandbox.writeFile("/home/agent/dir/.hidden", "");
+		expect(
+			Buffer.from(await sandbox.readFile("/home/agent/dir/a b.txt")).toString(),
+		).toBe("héllo\r\n");
+		expect((await sandbox.readdir("/home/agent/dir")).sort()).toEqual([
+			".hidden",
+			"a b.txt",
+			"nested",
+		]);
+		expect(await sandbox.stat("/home/agent/dir")).toEqual({
+			isDirectory: true,
+		});
+		expect(await sandbox.stat("/home/agent/dir/a b.txt")).toEqual({
+			isDirectory: false,
+		});
+		expect(await sandbox.exists("/home/agent/dir/.hidden")).toBe(true);
+		expect(await sandbox.exists("/home/agent/missing")).toBe(false);
+		await expect(sandbox.readFile("/home/agent/missing")).rejects.toThrow(
+			"No such file or directory",
+		);
+		await expect(sandbox.stat("/home/agent/missing")).rejects.toThrow(
+			"No such file or directory",
+		);
+	});
+
+	test("the sandbox reaches the internet", async () => {
+		const result = await sandbox.exec(
+			"curl -sS --max-time 8 -o /dev/null https://pypi.org/simple/",
+			{ cwd: sandbox.cwd },
+		);
+		expect(result).toMatchObject({ exitCode: 0, stderr: "" });
+	});
+
+	test("a destroyed sandbox connects as undefined", async () => {
+		const { provider, id } = await start();
+		await provider.destroy?.(context, id);
+		expect(await provider.connect(context, id)).toBeUndefined();
+	});
+});
