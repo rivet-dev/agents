@@ -54,6 +54,10 @@
 			"types": "./dist/freestyle.d.ts",
 			"default": "./dist/freestyle.js"
 		},
+		"./sandboxplease": {
+			"types": "./dist/sandboxplease.d.ts",
+			"default": "./dist/sandboxplease.js"
+		},
 		"./pi": {
 			"types": "./dist/pi/index.d.ts",
 			"default": "./dist/pi/index.js"
@@ -71,7 +75,8 @@
 		"@earendil-works/chord": "~1.7.0",
 		"@earendil-works/pi-durable": "~1.7.0",
 		"e2b": "^2.51.0",
-		"freestyle": "^0.2.16"
+		"freestyle": "^0.2.16",
+		"sandboxplease": "^0.5.0"
 	},
 	"peerDependenciesMeta": {
 		"@daytonaio/sdk": {
@@ -88,6 +93,9 @@
 		},
 		"freestyle": {
 			"optional": true
+		},
+		"sandboxplease": {
+			"optional": true
 		}
 	},
 	"devDependencies": {
@@ -97,6 +105,7 @@
 		"@types/node": "^24.0.0",
 		"e2b": "^2.51.0",
 		"freestyle": "^0.2.16",
+		"sandboxplease": "^0.5.0",
 		"typescript": "^5.9.2",
 		"vitest": "3.2.7"
 	},

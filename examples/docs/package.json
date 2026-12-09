@@ -29,7 +29,8 @@
 		"freestyle": "^0.2.16",
 		"hono": "^4.13.12",
 		"react": "^19.3.0",
-		"rivetkit": "^3.1.2"
+		"rivetkit": "^3.1.2",
+		"sandboxplease": "^0.5.0"
 	},
 	"devDependencies": {
 		"@types/node": "^24.0.0",

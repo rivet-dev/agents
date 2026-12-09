@@ -73,7 +73,17 @@ The first tool call creates the VM. Later prompts to the same key reuse it, with
 
 ## Other providers
 
-The same `sandbox` option takes E2B, Daytona, Freestyle, Docker for local development, or a provider you write. Change one import and one call. See [Sandbox Providers](/docs/actors/agents/sandbox-providers) for each provider's options, what it does while the agent sleeps, and how to write your own.
+The same `sandbox` option takes E2B, Daytona, Freestyle, SandboxPlease, Docker for local development, or a provider you write. Change one import and one call. See [Sandbox Providers](/docs/actors/agents/sandbox-providers) for each provider's options, what it does while the agent sleeps, and how to write your own.
+
+### SandboxPlease
+
+Install the SDK with `npm install sandboxplease` and set `SANDBOXPLEASE_API_KEY` in the worker's environment.
+
+<CodeSnippet file="examples/docs/sandboxes/sandboxplease.ts" />
+
+Pass `create.provider` to configure routing and fallbacks. The adapter requires a provider that supports pause so the sandbox can suspend when its Actor sleeps. It resumes the same sandbox on the next tool call if the sandbox is still available.
+
+The SDK uses command deadlines in whole seconds. Aborting a command stops waiting for its result, and the remote command can continue until it finishes or reaches its deadline.
 
 ## Without a sandbox
 
