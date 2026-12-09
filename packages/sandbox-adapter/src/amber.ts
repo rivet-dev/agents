@@ -139,11 +139,33 @@ function amberSandbox(
 	renew: () => Promise<unknown>,
 ): Sandbox {
 	let renewedAt = Date.now();
+	let renewing = false;
+	// At most one lease write is in flight, so a slow answer does not pile up writes.
 	const renewNow = () => {
+		if (renewing) return;
+		renewing = true;
 		renewedAt = Date.now();
-		renew().catch(() => {
-			renewedAt = 0;
-		});
+		renew().then(
+			() => {
+				renewing = false;
+			},
+			() => {
+				renewing = false;
+				renewedAt = 0;
+			},
+		);
+	};
+	// A command can run longer than the lease, so one timer renews it while any command runs.
+	let commands = 0;
+	let keepAlive: ReturnType<typeof setInterval> | undefined;
+	const begin = () => {
+		commands += 1;
+		if (commands === 1 && ttlSeconds !== null)
+			keepAlive = setInterval(renewNow, ttlSeconds * 500).unref();
+	};
+	const end = () => {
+		commands -= 1;
+		if (commands === 0) clearInterval(keepAlive);
 	};
 	// Renews a lease that is more than half spent, without delaying the call that uses the sandbox.
 	const used = () => {
@@ -169,11 +191,6 @@ function amberSandbox(
 		exec: async (command, options) => {
 			if (options.signal?.aborted) throw new Error("aborted");
 			used();
-			// A command can run longer than the lease, so the lease is renewed while it runs.
-			const keepAlive =
-				ttlSeconds === null
-					? undefined
-					: setInterval(renewNow, ttlSeconds * 500).unref();
 			const argv = ["/bin/sh", "-c", command];
 			const settings: ExecDetachedOptions = {
 				cwd: options.cwd,
@@ -182,6 +199,7 @@ function amberSandbox(
 				timeoutMs: options.timeoutMs || undefined,
 			};
 			const output = { onStdout: options.onData, onStderr: options.onData };
+			begin();
 			try {
 				if (!options.signal)
 					return toResult(await box.exec(argv, { ...settings, ...output }));
@@ -201,7 +219,7 @@ function amberSandbox(
 					);
 				throw error;
 			} finally {
-				clearInterval(keepAlive);
+				end();
 			}
 		},
 		readFile: (path) => {
@@ -241,8 +259,8 @@ function amberSandbox(
 
 /**
  * Runs the command as a detached run so that an abort can stop it. An abort
- * rejects with `Error("aborted")` once Amber confirms the stop, without waiting
- * for the output stream, or with the stop's own error if the stop fails.
+ * closes the output stream at once and rejects with `Error("aborted")` once
+ * Amber confirms the stop, or with the stop's own error if the stop fails.
  */
 async function stoppable(
 	box: AmberSandbox,
@@ -274,13 +292,17 @@ async function stoppable(
 	});
 	signal.addEventListener("abort", abort, { once: true });
 	if (signal.aborted) abort();
-	const attaching = box.attach(run.runId, {
-		...output,
-		timeoutMs:
-			settings.timeoutMs === undefined
-				? undefined
-				: settings.timeoutMs + RESULT_GRACE_MS,
-	});
+	// After an abort during the start, the output is not read at all.
+	const attaching = signal.aborted
+		? aborted
+		: box.attach(run.runId, {
+				...output,
+				signal,
+				timeoutMs:
+					settings.timeoutMs === undefined
+						? undefined
+						: settings.timeoutMs + RESULT_GRACE_MS,
+			});
 	try {
 		const ended = await Promise.race([attaching, aborted]);
 		if (signal.aborted) await aborted;
@@ -288,12 +310,25 @@ async function stoppable(
 	} catch (error) {
 		if (signal.aborted) await aborted;
 		// The output stream failed while the run can still be going, so the run is stopped first.
-		await stop().catch(() => {});
+		try {
+			await stop();
+		} catch (stopError) {
+			throw new AggregateError(
+				[error, stopError],
+				sanitizeErrorText(
+					`the output stream failed (${messageOf(error)}), and Amber did not confirm that the command stopped (${messageOf(stopError)})`,
+				),
+			);
+		}
 		throw error;
 	} finally {
 		signal.removeEventListener("abort", abort);
 		attaching.catch(() => {});
 	}
+}
+
+function messageOf(error: unknown): string {
+	return error instanceof Error ? error.message : String(error);
 }
 
 function toResult(result: ExecResult): SandboxExecResult {

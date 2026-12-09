@@ -33,6 +33,11 @@ class FakeAmber {
 	hungAttach = false;
 	/** Sandboxes whose lease ended. Amber keeps them for a while, but refuses a new lease. */
 	expired = new Set<string>();
+	/** Lease writes wait for this before Amber answers them. */
+	leaseGate: Promise<void> | undefined;
+	leaseError: Error | undefined;
+	/** Runs while a detached run starts. */
+	onStart = () => {};
 
 	client() {
 		return this as unknown as AmberClient;
@@ -65,6 +70,8 @@ class FakeAmber {
 
 	async extendLease(id: string, ttl: number | null) {
 		this.calls.push(["lease", id, ttl]);
+		await this.leaseGate;
+		if (this.leaseError) throw this.leaseError;
 		if (!this.boxes.has(id)) throw notFound();
 		if (this.expired.has(id))
 			throw new AmberConflictError({
@@ -85,9 +92,11 @@ class FakeAmber {
 			},
 			async execDetached(argv: string[], options: Record<string, unknown>) {
 				fake.calls.push(["execDetached", argv, options]);
+				fake.onStart();
 				return { runId: "run_1", sandboxId: id, raw: {} };
 			},
-			attach(runId: string) {
+			attach(runId: string, options: Record<string, unknown>) {
+				fake.calls.push(["attach", runId, options]);
 				if (fake.attachError) return Promise.reject(fake.attachError);
 				return new Promise<ExecResult>((resolve) =>
 					fake.runs.set(runId, resolve),
@@ -262,6 +271,131 @@ describe("amber provider", () => {
 		await expect(running).rejects.toThrow("service_unreachable");
 	});
 
+	test("the abort signal reaches the output stream, and an abort during the start never opens it", async () => {
+		const fake = new FakeAmber();
+		const { sandbox } = await connected(fake);
+		const controller = new AbortController();
+		const running = sandbox.exec("sleep 300", {
+			cwd: sandbox.cwd,
+			signal: controller.signal,
+		});
+		await vi.waitFor(() => expect(fake.runs.has("run_1")).toBe(true));
+		const attach = fake.calls.find(([kind]) => kind === "attach");
+		expect((attach?.[2] as { signal?: AbortSignal }).signal).toBe(
+			controller.signal,
+		);
+		controller.abort();
+		await expect(running).rejects.toThrow("aborted");
+
+		const early = new AbortController();
+		fake.onStart = () => early.abort();
+		const before = fake.calls.length;
+		await expect(
+			sandbox.exec("sleep 300", { cwd: sandbox.cwd, signal: early.signal }),
+		).rejects.toThrow("aborted");
+		expect(fake.calls.slice(before).map(([kind]) => kind)).toEqual([
+			"execDetached",
+			"stop",
+		]);
+	});
+
+	test("an output stream that fails and a stop that fails are both reported", async () => {
+		const fake = new FakeAmber();
+		const { sandbox } = await connected(fake);
+		const streamError = new Error("stream dropped");
+		const stopError = new AmberApiError({
+			status: 503,
+			code: "service_unreachable",
+			message: "the sandbox could not be reached",
+		});
+		fake.attachError = streamError;
+		fake.stopError = stopError;
+		const error = await sandbox
+			.exec("sleep 300", {
+				cwd: sandbox.cwd,
+				signal: new AbortController().signal,
+			})
+			.catch((e: unknown) => e);
+		expect(error).toBeInstanceOf(AggregateError);
+		expect((error as AggregateError).errors).toEqual([streamError, stopError]);
+		expect((error as Error).message).toContain("stream dropped");
+		expect((error as Error).message).toContain(
+			"did not confirm that the command stopped",
+		);
+		expect((error as Error).message).toContain("service_unreachable");
+	});
+
+	test("with ttlSeconds, commands share one renewal timer, and a slow renewal is not repeated", async () => {
+		vi.useFakeTimers();
+		try {
+			const fake = new FakeAmber();
+			const { sandbox } = await connected(fake, { ttlSeconds: 10 });
+			const writes = () =>
+				fake.calls.filter(([kind]) => kind === "lease").length - 1;
+			const gate = () => {
+				let open = () => {};
+				const closed = new Promise<void>((resolve) => {
+					open = resolve;
+				});
+				return { closed, open };
+			};
+			const first = gate();
+			const second = gate();
+			fake.gate = first.closed;
+			const one = sandbox.exec("sleep 60", { cwd: sandbox.cwd });
+			await vi.advanceTimersByTimeAsync(2_500);
+			fake.gate = second.closed;
+			const two = sandbox.exec("sleep 60", { cwd: sandbox.cwd });
+			// One timer for both commands: writes at 5 s and 10 s, not also at 7.5 s and 12.5 s.
+			await vi.advanceTimersByTimeAsync(10_000);
+			expect(writes()).toBe(2);
+			// Amber answers slowly: the write at 15 s is the only one until it is answered.
+			const site = gate();
+			fake.leaseGate = site.closed;
+			await vi.advanceTimersByTimeAsync(15_000);
+			expect(writes()).toBe(3);
+			site.open();
+			fake.leaseGate = undefined;
+			// The first command ends, and the timer goes on for the second.
+			first.open();
+			await one;
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(writes()).toBe(4);
+			// The last command ends, and the timer stops.
+			second.open();
+			await two;
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(writes()).toBe(4);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("with ttlSeconds, a renewal that fails is tried again on the next tick", async () => {
+		vi.useFakeTimers();
+		try {
+			const fake = new FakeAmber();
+			const { sandbox } = await connected(fake, { ttlSeconds: 10 });
+			const writes = () =>
+				fake.calls.filter(([kind]) => kind === "lease").length - 1;
+			let finish = () => {};
+			fake.gate = new Promise<void>((resolve) => {
+				finish = resolve;
+			});
+			fake.leaseError = new Error("the site could not be reached");
+			const running = sandbox.exec("sleep 60", { cwd: sandbox.cwd });
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(writes()).toBe(1);
+			fake.leaseError = undefined;
+			await vi.advanceTimersByTimeAsync(5_000);
+			expect(writes()).toBe(2);
+			finish();
+			await running;
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	test("an output stream that fails stops the run before the error is reported", async () => {
 		const fake = new FakeAmber();
 		const { sandbox } = await connected(fake);
@@ -388,22 +522,25 @@ describe.skipIf(!process.env.AMBER_API_KEY)("amber provider on Amber", () => {
 		});
 	});
 
-	test("output streams before the command ends, and aborting kills it", async () => {
+	test("output streams before the command ends, and aborting kills it and ends its output", async () => {
 		const controller = new AbortController();
 		const chunks: string[] = [];
 		const running = sandbox.exec(
-			"echo $$ > /tmp/pid; echo started; exec sleep 300",
+			"echo $$ > /tmp/pid; echo started; while :; do echo tick; sleep 0.05; done",
 			{
 				cwd: sandbox.cwd,
 				signal: controller.signal,
 				onData: (chunk) => chunks.push(Buffer.from(chunk).toString()),
 			},
 		);
-		await vi.waitFor(() => expect(chunks.join("")).toContain("started"), {
+		await vi.waitFor(() => expect(chunks.join("")).toContain("tick"), {
 			timeout: 30_000,
 		});
 		controller.abort();
+		const seen = chunks.length;
 		await expect(running).rejects.toThrow("aborted");
+		await new Promise((resolve) => setTimeout(resolve, 1_000));
+		expect(chunks.length).toBe(seen);
 		const alive = await sandbox.exec('kill -0 "$(cat /tmp/pid)"', {
 			cwd: sandbox.cwd,
 		});
