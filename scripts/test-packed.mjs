@@ -104,8 +104,7 @@ if (
 	);
 }
 
-// The e2b, daytona, and freestyle entrypoints need optional peer SDKs, so only check that
-// they were packed.
+// Check the packed files for entrypoints with optional peer SDKs.
 const adapterFiles = await readdir(
 	join(fixture, "node_modules/@rivet-dev/sandbox-adapter/dist"),
 );
@@ -115,6 +114,7 @@ for (const entry of [
 	"e2b.js",
 	"daytona.js",
 	"freestyle.js",
+	"sandboxplease.js",
 ]) {
 	if (!adapterFiles.includes(entry))
 		throw new Error(`packed sandbox adapter is missing dist/${entry}`);
