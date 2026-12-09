@@ -12,6 +12,7 @@
 	"bugs": "https://github.com/rivet-dev/agents/issues",
 	"keywords": [
 		"sandbox",
+		"amber",
 		"e2b",
 		"daytona",
 		"freestyle",
@@ -37,6 +38,10 @@
 		"./agentos": {
 			"types": "./dist/agentos.d.ts",
 			"default": "./dist/agentos.js"
+		},
+		"./amber": {
+			"types": "./dist/amber.d.ts",
+			"default": "./dist/amber.js"
 		},
 		"./e2b": {
 			"types": "./dist/e2b.d.ts",
@@ -67,6 +72,7 @@
 		"test": "vitest run"
 	},
 	"peerDependencies": {
+		"@amber-sandbox/sdk": "^0.1.0",
 		"@daytonaio/sdk": "^0.216.0",
 		"@earendil-works/chord": "~1.7.0",
 		"@earendil-works/pi-durable": "~1.7.0",
@@ -74,6 +80,9 @@
 		"freestyle": "^0.2.16"
 	},
 	"peerDependenciesMeta": {
+		"@amber-sandbox/sdk": {
+			"optional": true
+		},
 		"@daytonaio/sdk": {
 			"optional": true
 		},
@@ -91,6 +100,7 @@
 		}
 	},
 	"devDependencies": {
+		"@amber-sandbox/sdk": "^0.1.0",
 		"@daytonaio/sdk": "^0.216.0",
 		"@earendil-works/chord": "1.7.0",
 		"@earendil-works/pi-durable": "1.7.0",

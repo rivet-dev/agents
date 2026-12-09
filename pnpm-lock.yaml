@@ -20,6 +20,9 @@ importers:
 
   examples/docs:
     dependencies:
+      '@amber-sandbox/sdk':
+        specifier: ^0.1.0
+        version: 0.1.0
       '@aws-sdk/client-s3':
         specifier: ^3.1185.0
         version: 3.1185.0
@@ -172,6 +175,9 @@ importers:
 
   packages/sandbox-adapter:
     devDependencies:
+      '@amber-sandbox/sdk':
+        specifier: ^0.1.0
+        version: 0.1.0
       '@daytonaio/sdk':
         specifier: ^0.216.0
         version: 0.216.1(debug@4.4.3)
@@ -248,6 +254,10 @@ importers:
         version: 5.9.3
 
 packages:
+
+  '@amber-sandbox/sdk@0.1.0':
+    resolution: {integrity: sha512-1R7gTAM9T4v6OzS13+xThWGrTdNJdLhfiqe6tXheJsUB7mgxuL/3XMQ+7H3J/ZLAZOB0ZOkD+4WirJD82Jt+pA==}
+    engines: {node: '>=18'}
 
   '@anthropic-ai/sdk@0.129.0':
     resolution: {integrity: sha512-MH7LB20kNpGLUpPTe2OG5XvL/KhX8HUO9XyBaFjgFk6TLS4Xjt0VPIuMKywe7POKKPslX+QxSlVok9e+8kG5Nw==}
@@ -3787,6 +3797,8 @@ packages:
     resolution: {integrity: sha512-v5l/aFXZQeai4awLbOpSoHecE9UiMrnfx75tEXLjNonXVARxQ5mOeipTjROUchszUNCqnE+hqAMujRsRHsut2Q==}
 
 snapshots:
+
+  '@amber-sandbox/sdk@0.1.0': {}
 
   '@anthropic-ai/sdk@0.129.0(zod@4.6.5)':
     dependencies:
