@@ -73,7 +73,15 @@ The first tool call creates the VM. Later prompts to the same key reuse it, with
 
 ## Other providers
 
-The same `sandbox` option takes E2B, Daytona, Freestyle, Docker for local development, or a provider you write. Change one import and one call. See [Sandbox Providers](/docs/actors/agents/sandbox-providers) for each provider's options, what it does while the agent sleeps, and how to write your own.
+The same `sandbox` option takes E2B, Daytona, Freestyle, Floo, Docker for local development, or a provider you write. Change one import and one call. See [Sandbox Providers](/docs/actors/agents/sandbox-providers) for each provider's options, what it does while the agent sleeps, and how to write your own.
+
+### Floo
+
+[Floo](https://getfloo.com) runs isolated code-execution sandboxes through its API: a sandbox's files need no machine, and a micro-VM attaches only while a command runs. Set `FLOO_KEY` to a Floo API key and pass `flooProvider()`:
+
+<CodeSnippet file="examples/docs/sandboxes/floo.ts" title="server.ts" />
+
+The sandbox is paused while the agent sleeps and resumed on the next tool call, with its files kept in place. Destroying the agent terminates its sandbox.
 
 ## Without a sandbox
 
