@@ -3,10 +3,12 @@ import { posix } from "node:path";
 import {
 	AmberApiError,
 	AmberClient,
+	AmberConflictError,
 	AmberNotFoundError,
 	type Sandbox as AmberSandbox,
-	ExecResult,
 	type ExecDetachedOptions,
+	type ExecResult,
+	sanitizeErrorText,
 } from "@amber-sandbox/sdk";
 import type { Sandbox, SandboxExecResult, SandboxProvider } from "./index.js";
 
@@ -83,6 +85,14 @@ export function amberProvider(
 				await renew();
 			} catch (error) {
 				if (error instanceof AmberNotFoundError) return undefined;
+				if (
+					error instanceof AmberConflictError &&
+					error.code === "lease_expired"
+				) {
+					// A sandbox whose lease ended is not used again, so it is deleted now and reported as gone.
+					await amberClient.delete(id).catch(() => {});
+					return undefined;
+				}
 				throw error;
 			}
 			const sandbox = amberSandbox(
@@ -128,15 +138,17 @@ function amberSandbox(
 	ttlSeconds: number | null,
 	renew: () => Promise<unknown>,
 ): Sandbox {
-	// Renews a lease that is more than half spent, without delaying the call that uses the sandbox.
 	let renewedAt = Date.now();
-	const used = () => {
-		if (ttlSeconds === null || Date.now() - renewedAt < ttlSeconds * 500)
-			return;
+	const renewNow = () => {
 		renewedAt = Date.now();
 		renew().catch(() => {
 			renewedAt = 0;
 		});
+	};
+	// Renews a lease that is more than half spent, without delaying the call that uses the sandbox.
+	const used = () => {
+		if (ttlSeconds !== null && Date.now() - renewedAt >= ttlSeconds * 500)
+			renewNow();
 	};
 	const run = (argv: string[]) => {
 		used();
@@ -145,8 +157,10 @@ function amberSandbox(
 	const check = (result: ExecResult) => {
 		if (!result.ok)
 			throw new Error(
-				result.stderrText.trim() ||
-					`command failed with exit code ${result.returncode}`,
+				sanitizeErrorText(
+					result.stderrText.trim() ||
+						`command failed with exit code ${result.returncode}`,
+				),
 			);
 		return result;
 	};
@@ -155,6 +169,11 @@ function amberSandbox(
 		exec: async (command, options) => {
 			if (options.signal?.aborted) throw new Error("aborted");
 			used();
+			// A command can run longer than the lease, so the lease is renewed while it runs.
+			const keepAlive =
+				ttlSeconds === null
+					? undefined
+					: setInterval(renewNow, ttlSeconds * 500).unref();
 			const argv = ["/bin/sh", "-c", command];
 			const settings: ExecDetachedOptions = {
 				cwd: options.cwd,
@@ -175,10 +194,14 @@ function amberSandbox(
 					error.message.includes("(os error 2)")
 				)
 					throw new Error(
-						`could not start /bin/sh in ${options.cwd}: No such file or directory`,
+						sanitizeErrorText(
+							`could not start /bin/sh in ${options.cwd}: No such file or directory`,
+						),
 						{ cause: error },
 					);
 				throw error;
+			} finally {
+				clearInterval(keepAlive);
 			}
 		},
 		readFile: (path) => {
@@ -217,8 +240,9 @@ function amberSandbox(
 }
 
 /**
- * Runs the command as a detached run so that an abort can stop it. Amber
- * kills a stopped run, and its output stream then ends.
+ * Runs the command as a detached run so that an abort can stop it. An abort
+ * rejects with `Error("aborted")` once Amber confirms the stop, without waiting
+ * for the output stream, or with the stop's own error if the stop fails.
  */
 async function stoppable(
 	box: AmberSandbox,
@@ -231,30 +255,44 @@ async function stoppable(
 	signal: AbortSignal,
 ): Promise<SandboxExecResult> {
 	const run = await box.execDetached(argv, settings);
-	let stopped: Promise<unknown> | undefined;
+	let stopping: Promise<void> | undefined;
+	// Resolves once Amber confirms that the run ended. A run that is gone counts as stopped.
 	const stop = () => {
-		stopped ??= box.stop(run.runId).catch(() => {});
+		stopping ??= box.stop(run.runId).then(
+			() => {},
+			(error: unknown) => {
+				if (!(error instanceof AmberNotFoundError)) throw error;
+			},
+		);
+		return stopping;
 	};
-	signal.addEventListener("abort", stop, { once: true });
+	let abort = () => {};
+	const aborted = new Promise<never>((_, reject) => {
+		abort = () => {
+			stop().then(() => reject(new Error("aborted")), reject);
+		};
+	});
+	signal.addEventListener("abort", abort, { once: true });
+	if (signal.aborted) abort();
+	const attaching = box.attach(run.runId, {
+		...output,
+		timeoutMs:
+			settings.timeoutMs === undefined
+				? undefined
+				: settings.timeoutMs + RESULT_GRACE_MS,
+	});
 	try {
-		if (signal.aborted) stop();
-		const ended = await box
-			.attach(run.runId, {
-				...output,
-				timeoutMs:
-					settings.timeoutMs === undefined
-						? undefined
-						: settings.timeoutMs + RESULT_GRACE_MS,
-			})
-			.catch((error: unknown) => error);
-		if (signal.aborted) {
-			await stopped;
-			throw new Error("aborted");
-		}
-		if (!(ended instanceof ExecResult)) throw ended;
+		const ended = await Promise.race([attaching, aborted]);
+		if (signal.aborted) await aborted;
 		return toResult(ended);
+	} catch (error) {
+		if (signal.aborted) await aborted;
+		// The output stream failed while the run can still be going, so the run is stopped first.
+		await stop().catch(() => {});
+		throw error;
 	} finally {
-		signal.removeEventListener("abort", stop);
+		signal.removeEventListener("abort", abort);
+		attaching.catch(() => {});
 	}
 }
 

@@ -1,6 +1,7 @@
 import {
 	AmberApiError,
 	AmberClient,
+	AmberConflictError,
 	AmberNotFoundError,
 	ExecResult,
 } from "@amber-sandbox/sdk";
@@ -24,6 +25,14 @@ class FakeAmber {
 	placeBeforeError = false;
 	answer = (_argv: string[]) => new ExecResult({ exitCode: 0 });
 	runs = new Map<string, (result: ExecResult) => void>();
+	/** Commands wait for this before they answer. */
+	gate: Promise<void> | undefined;
+	attachError: Error | undefined;
+	stopError: Error | undefined;
+	/** The output stream of a stopped run never ends, as a stream whose socket hangs. */
+	hungAttach = false;
+	/** Sandboxes whose lease ended. Amber keeps them for a while, but refuses a new lease. */
+	expired = new Set<string>();
 
 	client() {
 		return this as unknown as AmberClient;
@@ -57,6 +66,12 @@ class FakeAmber {
 	async extendLease(id: string, ttl: number | null) {
 		this.calls.push(["lease", id, ttl]);
 		if (!this.boxes.has(id)) throw notFound();
+		if (this.expired.has(id))
+			throw new AmberConflictError({
+				status: 409,
+				code: "lease_expired",
+				message: "This sandbox lease has expired.",
+			});
 	}
 
 	attachSandbox(id: string) {
@@ -65,6 +80,7 @@ class FakeAmber {
 			id,
 			async exec(argv: string[], options: Record<string, unknown>) {
 				fake.calls.push(["exec", argv, options]);
+				await fake.gate;
 				return fake.answer(argv);
 			},
 			async execDetached(argv: string[], options: Record<string, unknown>) {
@@ -72,18 +88,20 @@ class FakeAmber {
 				return { runId: "run_1", sandboxId: id, raw: {} };
 			},
 			attach(runId: string) {
+				if (fake.attachError) return Promise.reject(fake.attachError);
 				return new Promise<ExecResult>((resolve) =>
 					fake.runs.set(runId, resolve),
 				);
 			},
 			async stop(runId: string) {
 				fake.calls.push(["stop", runId]);
+				if (fake.stopError) throw fake.stopError;
 				const result = new ExecResult({
 					exitCode: null,
 					signal: 9,
 					stopped: true,
 				});
-				fake.runs.get(runId)?.(result);
+				if (!fake.hungAttach) fake.runs.get(runId)?.(result);
 				return result;
 			},
 		};
@@ -145,6 +163,15 @@ describe("amber provider", () => {
 		expect(fake.calls.at(-1)).toEqual(["delete", "box_1"]);
 	});
 
+	test("a sandbox whose lease ended is deleted and connects as undefined", async () => {
+		const fake = new FakeAmber();
+		const { provider, id } = await connected(fake, { ttlSeconds: 60 });
+		fake.expired.add(id);
+		expect(await provider.connect(context, id)).toBeUndefined();
+		expect(fake.calls.at(-1)).toEqual(["delete", id]);
+		expect(fake.boxes.has(id)).toBe(false);
+	});
+
 	test("a sandbox that no longer exists connects as undefined, and destroying it again succeeds", async () => {
 		const fake = new FakeAmber();
 		const { provider, id } = await connected(fake);
@@ -197,6 +224,106 @@ describe("amber provider", () => {
 			sandbox.exec("true", { cwd: sandbox.cwd, signal: controller.signal }),
 		).rejects.toThrow("aborted");
 		expect(fake.calls.at(-1)).toEqual(["stop", "run_1"]);
+	});
+
+	test("an abort rejects once Amber confirms the stop, even when the output stream hangs", async () => {
+		for (const stopError of [undefined, notFound()]) {
+			const fake = new FakeAmber();
+			const { sandbox } = await connected(fake);
+			fake.hungAttach = true;
+			fake.stopError = stopError;
+			const controller = new AbortController();
+			const running = sandbox.exec("sleep 300", {
+				cwd: sandbox.cwd,
+				signal: controller.signal,
+			});
+			await vi.waitFor(() => expect(fake.runs.has("run_1")).toBe(true));
+			controller.abort();
+			await expect(running).rejects.toThrow("aborted");
+			expect(fake.calls.at(-1)).toEqual(["stop", "run_1"]);
+		}
+	});
+
+	test("a stop that fails is reported, not hidden behind aborted", async () => {
+		const fake = new FakeAmber();
+		const { sandbox } = await connected(fake);
+		fake.stopError = new AmberApiError({
+			status: 503,
+			code: "service_unreachable",
+			message: "the sandbox could not be reached",
+		});
+		const controller = new AbortController();
+		const running = sandbox.exec("sleep 300", {
+			cwd: sandbox.cwd,
+			signal: controller.signal,
+		});
+		await vi.waitFor(() => expect(fake.runs.has("run_1")).toBe(true));
+		controller.abort();
+		await expect(running).rejects.toThrow("service_unreachable");
+	});
+
+	test("an output stream that fails stops the run before the error is reported", async () => {
+		const fake = new FakeAmber();
+		const { sandbox } = await connected(fake);
+		fake.attachError = new Error("stream dropped");
+		await expect(
+			sandbox.exec("sleep 300", {
+				cwd: sandbox.cwd,
+				signal: new AbortController().signal,
+			}),
+		).rejects.toThrow("stream dropped");
+		expect(fake.calls.at(-1)).toEqual(["stop", "run_1"]);
+	});
+
+	test("with ttlSeconds, the lease is renewed while a long command runs, and not after it", async () => {
+		vi.useFakeTimers();
+		try {
+			const fake = new FakeAmber();
+			const { sandbox } = await connected(fake, { ttlSeconds: 10 });
+			const leases = () =>
+				fake.calls.filter(([kind]) => kind === "lease").length;
+			let finish = () => {};
+			fake.gate = new Promise<void>((resolve) => {
+				finish = resolve;
+			});
+			const running = sandbox.exec("sleep 60", { cwd: sandbox.cwd });
+			await vi.advanceTimersByTimeAsync(25_000);
+			expect(leases()).toBe(6);
+			finish();
+			await running;
+			await vi.advanceTimersByTimeAsync(60_000);
+			expect(leases()).toBe(6);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	test("errors the provider writes hide addresses, internal hosts and tokens", async () => {
+		const fake = new FakeAmber();
+		const { sandbox } = await connected(fake);
+		const token = "a".repeat(64);
+		fake.answer = () =>
+			new ExecResult({
+				exitCode: 1,
+				stderr: Buffer.from(`mkdir: 10.1.2.3:443 node.door.ac0.app ${token}\n`),
+			});
+		const error = await sandbox.mkdir("/x").catch((e: Error) => e);
+		expect(error).toBeInstanceOf(Error);
+		for (const leak of ["10.1.2.3", "node.door.ac0.app", token])
+			expect((error as Error).message).not.toContain(leak);
+		fake.answer = () => {
+			throw new AmberApiError({
+				status: 422,
+				code: "not_started",
+				message:
+					"/bin/sh could not be started: No such file or directory (os error 2)",
+			});
+		};
+		await expect(
+			sandbox.exec("pwd", { cwd: "/srv/node.door.ac0.app/10.1.2.3" }),
+		).rejects.toThrow(
+			"could not start /bin/sh in /srv/[redacted]/[redacted]: No such file or directory",
+		);
 	});
 
 	test("a missing working directory is named in the error", async () => {
@@ -336,6 +463,12 @@ describe.skipIf(!process.env.AMBER_API_KEY)("amber provider on Amber", () => {
 	test("a destroyed sandbox connects as undefined", async () => {
 		const { provider, id } = await start();
 		await provider.destroy?.(context, id);
+		expect(await provider.connect(context, id)).toBeUndefined();
+	});
+
+	test("a sandbox whose lease ended connects as undefined", async () => {
+		const { provider, id } = await start({ ttlSeconds: 2 });
+		await new Promise((resolve) => setTimeout(resolve, 4_000));
 		expect(await provider.connect(context, id)).toBeUndefined();
 	});
 });
