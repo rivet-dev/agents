@@ -24,7 +24,10 @@ use sandbox_agent_agent_credentials::{
     extract_all_credentials, AuthType, CredentialExtractionOptions, ExtractedCredentials,
     ProviderCredentials,
 };
-use sandbox_agent_agent_management::agents::{AgentId, AgentManager, InstallOptions};
+use sandbox_agent_agent_management::agents::{
+    load_custom_agents_file, parse_custom_agents_json, validate_custom_agent_list, AgentId,
+    AgentManager, CustomAgentConfig, InstallOptions,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -113,6 +116,10 @@ pub struct ServerArgs {
 
     #[arg(long = "no-telemetry")]
     no_telemetry: bool,
+
+    /// Path to a JSON file defining custom ACP agents (or set SANDBOX_AGENT_CUSTOM_AGENTS_FILE).
+    #[arg(long = "custom-agents-file", value_name = "PATH")]
+    custom_agents_file: Option<PathBuf>,
 }
 
 #[derive(Args, Debug)]
@@ -460,8 +467,22 @@ fn run_server(cli: &CliConfig, server: &ServerArgs) -> Result<(), CliError> {
         BrandingMode::SandboxAgent
     };
 
+    let env_file = std::env::var("SANDBOX_AGENT_CUSTOM_AGENTS_FILE").ok();
+    let env_json = std::env::var("SANDBOX_AGENT_CUSTOM_AGENTS").ok();
+    let custom_agents =
+        resolve_custom_agents_for_server(server, env_file.as_deref(), env_json.as_deref())?;
+
     let agent_manager = AgentManager::new(default_install_dir())
+        .and_then(|manager| manager.with_custom_agents(custom_agents))
         .map_err(|err| CliError::Server(err.to_string()))?;
+    if !agent_manager.custom_agents().is_empty() {
+        let ids: Vec<&str> = agent_manager
+            .custom_agents()
+            .iter()
+            .map(|agent| agent.id.as_str())
+            .collect();
+        tracing::info!(custom_agents = ?ids, "registered custom agents");
+    }
     let state = Arc::new(AppState::with_branding(auth, agent_manager, branding));
     let (mut router, state) = build_router_with_state(state);
 
@@ -1380,6 +1401,35 @@ fn maybe_redirect_server_logs() {
     }
 }
 
+fn resolve_custom_agents_for_server(
+    server: &ServerArgs,
+    env_file: Option<&str>,
+    env_json: Option<&str>,
+) -> Result<Vec<CustomAgentConfig>, CliError> {
+    let mut configs = Vec::new();
+
+    let file_path = server.custom_agents_file.clone().or_else(|| {
+        env_file
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(path) = file_path {
+        configs.extend(
+            load_custom_agents_file(&path).map_err(|err| CliError::Server(err.to_string()))?,
+        );
+    }
+
+    if let Some(raw_json) = env_json.map(str::trim).filter(|v| !v.is_empty()) {
+        configs.extend(
+            parse_custom_agents_json(raw_json).map_err(|err| CliError::Server(err.to_string()))?,
+        );
+    }
+
+    validate_custom_agent_list(&configs).map_err(|err| CliError::Server(err.to_string()))?;
+    Ok(configs)
+}
+
 fn build_cors_layer(server: &ServerArgs) -> Result<CorsLayer, CliError> {
     let mut cors = CorsLayer::new();
 
@@ -1748,5 +1798,43 @@ mod tests {
         assert!(thought_values.contains(&"low"));
         assert!(thought_values.contains(&"medium"));
         assert!(thought_values.contains(&"high"));
+    }
+
+    #[test]
+    fn resolve_custom_agents_merges_file_and_env_and_rejects_duplicates() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let file_path = temp_dir.path().join("custom-agents.json");
+        std::fs::write(
+            &file_path,
+            r#"[{ "id": "from-file", "command": "/bin/echo", "args": ["file"] }]"#,
+        )
+        .expect("write file");
+
+        let server = ServerArgs {
+            host: DEFAULT_HOST.to_string(),
+            port: DEFAULT_PORT,
+            cors_allow_origin: Vec::new(),
+            cors_allow_method: Vec::new(),
+            cors_allow_header: Vec::new(),
+            cors_allow_credentials: false,
+            no_telemetry: true,
+            custom_agents_file: Some(file_path),
+        };
+
+        let resolved = resolve_custom_agents_for_server(
+            &server,
+            None,
+            Some(r#"[{ "id": "from-env", "command": "env-agent", "args": ["--stdio"] }]"#),
+        )
+        .expect("resolve custom agents");
+        let ids: Vec<&str> = resolved.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["from-file", "from-env"]);
+
+        let dup = resolve_custom_agents_for_server(
+            &server,
+            None,
+            Some(r#"[{ "id": "From-File", "command": "env-bin" }]"#),
+        );
+        assert!(dup.is_err());
     }
 }

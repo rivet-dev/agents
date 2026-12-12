@@ -8,7 +8,9 @@ use acp_http_adapter::process::{AdapterError, AdapterRuntime, PostOutcome};
 use acp_http_adapter::registry::LaunchSpec;
 use axum::response::sse::Event;
 use futures::Stream;
-use sandbox_agent_agent_management::agents::{AgentId, AgentManager, InstallOptions};
+use sandbox_agent_agent_management::agents::{
+    AgentError, AgentId, AgentManager, AgentTarget, InstallOptions,
+};
 use sandbox_agent_error::SandboxError;
 use sandbox_agent_opencode_adapter::{AcpDispatch, AcpDispatchResult, AcpPayloadStream};
 use serde_json::{Number, Value};
@@ -34,7 +36,7 @@ struct AcpProxyRuntimeInner {
 #[derive(Debug)]
 struct ProxyInstance {
     server_id: String,
-    agent: AgentId,
+    agent: AgentTarget,
     runtime: Arc<AdapterRuntime>,
     created_at_ms: i64,
 }
@@ -48,7 +50,7 @@ pub enum ProxyPostOutcome {
 #[derive(Debug, Clone)]
 pub struct AcpServerInstanceInfo {
     pub server_id: String,
-    pub agent: AgentId,
+    pub agent: AgentTarget,
     pub created_at_ms: i64,
 }
 
@@ -92,7 +94,7 @@ impl AcpProxyRuntime {
             .values()
             .map(|instance| AcpServerInstanceInfo {
                 server_id: instance.server_id.clone(),
-                agent: instance.agent,
+                agent: instance.agent.clone(),
                 created_at_ms: instance.created_at_ms,
             })
             .collect::<Vec<_>>();
@@ -103,7 +105,7 @@ impl AcpProxyRuntime {
     pub async fn post(
         &self,
         server_id: &str,
-        bootstrap_agent: Option<AgentId>,
+        bootstrap_agent: Option<AgentTarget>,
         payload: Value,
     ) -> Result<ProxyPostOutcome, SandboxError> {
         let method: String = payload
@@ -134,7 +136,7 @@ impl AcpProxyRuntime {
             "acp_proxy: instance resolved"
         );
 
-        let payload = normalize_payload_for_agent(instance.agent, payload);
+        let payload = normalize_payload_for_agent(&instance.agent, payload);
 
         match instance.runtime.post(payload).await {
             Ok(PostOutcome::Response(value)) => {
@@ -146,7 +148,7 @@ impl AcpProxyRuntime {
                     total_ms = total_ms,
                     "acp_proxy: POST → response"
                 );
-                let value = annotate_agent_error(instance.agent, value);
+                let value = annotate_agent_error(&instance.agent, value);
                 let value = annotate_agent_stderr(value, &instance.runtime).await;
                 Ok(ProxyPostOutcome::Response(value))
             }
@@ -168,7 +170,7 @@ impl AcpProxyRuntime {
                     error = %err,
                     "acp_proxy: POST → error"
                 );
-                Err(map_adapter_error(err, Some(instance.agent)))
+                Err(map_adapter_error(err, Some(&instance.agent)))
             }
         }
     }
@@ -220,7 +222,7 @@ impl AcpProxyRuntime {
     async fn get_or_create_instance(
         &self,
         server_id: &str,
-        bootstrap_agent: Option<AgentId>,
+        bootstrap_agent: Option<AgentTarget>,
     ) -> Result<Arc<ProxyInstance>, SandboxError> {
         if let Some(existing) = self.inner.instances.read().await.get(server_id).cloned() {
             if let Some(agent) = bootstrap_agent {
@@ -278,7 +280,7 @@ impl AcpProxyRuntime {
     async fn create_instance(
         &self,
         server_id: &str,
-        agent: AgentId,
+        agent: AgentTarget,
     ) -> Result<Arc<ProxyInstance>, SandboxError> {
         let total_started = std::time::Instant::now();
         tracing::info!(
@@ -287,35 +289,74 @@ impl AcpProxyRuntime {
             "create_instance: starting"
         );
 
-        let install_started = std::time::Instant::now();
-        self.ensure_installed(agent).await?;
-        tracing::info!(
-            server_id = server_id,
-            agent = agent.as_str(),
-            install_ms = install_started.elapsed().as_millis() as u64,
-            "create_instance: agent installed/verified"
-        );
-
         let resolve_started = std::time::Instant::now();
-        let manager = self.inner.agent_manager.clone();
-        let mut launch = tokio::task::spawn_blocking(move || manager.resolve_agent_process(agent))
-            .await
-            .map_err(|err| SandboxError::StreamError {
-                message: format!("failed to resolve agent process launch spec: {err}"),
-            })?
-            .map_err(|err| SandboxError::StreamError {
-                message: err.to_string(),
-            })?;
+        let launch = match &agent {
+            AgentTarget::Builtin(builtin) => {
+                let builtin = *builtin;
+                let install_started = std::time::Instant::now();
+                self.ensure_installed(builtin).await?;
+                tracing::info!(
+                    server_id = server_id,
+                    agent = builtin.as_str(),
+                    install_ms = install_started.elapsed().as_millis() as u64,
+                    "create_instance: agent installed/verified"
+                );
 
-        if agent == AgentId::Mock {
-            if let Ok(exe) = std::env::current_exe() {
-                let path = exe.to_string_lossy().to_string();
+                let manager = self.inner.agent_manager.clone();
+                let mut launch =
+                    tokio::task::spawn_blocking(move || manager.resolve_agent_process(builtin))
+                        .await
+                        .map_err(|err| SandboxError::StreamError {
+                            message: format!("failed to resolve agent process launch spec: {err}"),
+                        })?
+                        .map_err(|err| SandboxError::StreamError {
+                            message: err.to_string(),
+                        })?;
+
+                if builtin == AgentId::Mock {
+                    if let Ok(exe) = std::env::current_exe() {
+                        let path = exe.to_string_lossy().to_string();
+                        launch
+                            .env
+                            .entry("SANDBOX_AGENT_BIN".to_string())
+                            .or_insert(path);
+                    }
+                }
                 launch
-                    .env
-                    .entry("SANDBOX_AGENT_BIN".to_string())
-                    .or_insert(path);
             }
-        }
+            AgentTarget::Custom(custom_id) => {
+                let spec = self
+                    .inner
+                    .agent_manager
+                    .get_custom_agent(custom_id)
+                    .cloned()
+                    .ok_or_else(|| SandboxError::UnsupportedAgent {
+                        agent: custom_id.clone(),
+                    })?;
+                let manager = self.inner.agent_manager.clone();
+                tokio::task::spawn_blocking(move || manager.resolve_custom_agent_process(&spec))
+                    .await
+                    .map_err(|err| SandboxError::StreamError {
+                        message: format!(
+                            "failed to resolve custom agent process launch spec: {err}"
+                        ),
+                    })?
+                    .map_err(|err| match err {
+                        AgentError::CustomAgentCommandNotFound { agent, command } => {
+                            tracing::warn!(
+                                server_id = server_id,
+                                agent = %agent,
+                                command = %command,
+                                "create_instance: custom agent command not found"
+                            );
+                            SandboxError::AgentNotInstalled { agent }
+                        }
+                        other => SandboxError::StreamError {
+                            message: other.to_string(),
+                        },
+                    })?
+            }
+        };
 
         tracing::info!(
             server_id = server_id,
@@ -336,7 +377,7 @@ impl AcpProxyRuntime {
             self.inner.request_timeout,
         )
         .await
-        .map_err(|err| map_adapter_error(err, Some(agent)))?;
+        .map_err(|err| map_adapter_error(err, Some(&agent)))?;
 
         let total_ms = total_started.elapsed().as_millis() as u64;
         tracing::info!(
@@ -440,8 +481,17 @@ impl AcpDispatch for AcpProxyRuntime {
         payload: Value,
     ) -> Pin<Box<dyn Future<Output = Result<AcpDispatchResult, String>> + Send + '_>> {
         let server_id = server_id.to_string();
-        let agent = bootstrap_agent.and_then(AgentId::parse);
+        let agent_result = match bootstrap_agent {
+            Some(raw) => match self.inner.agent_manager.resolve_agent_target(raw) {
+                Some(target) => Ok(Some(target)),
+                None => Err(SandboxError::UnsupportedAgent {
+                    agent: raw.to_string(),
+                }),
+            },
+            None => Ok(None),
+        };
         Box::pin(async move {
+            let agent = agent_result.map_err(|err| err.to_string())?;
             match self.post(&server_id, agent, payload).await {
                 Ok(ProxyPostOutcome::Response(value)) => Ok(AcpDispatchResult::Response(value)),
                 Ok(ProxyPostOutcome::Accepted) => Ok(AcpDispatchResult::Accepted),
@@ -475,7 +525,7 @@ impl AcpDispatch for AcpProxyRuntime {
     }
 }
 
-fn map_adapter_error(err: AdapterError, agent: Option<AgentId>) -> SandboxError {
+fn map_adapter_error(err: AdapterError, agent: Option<&AgentTarget>) -> SandboxError {
     match err {
         AdapterError::InvalidEnvelope => SandboxError::InvalidRequest {
             message: "request body must be a JSON-RPC object".to_string(),
@@ -523,8 +573,8 @@ fn map_adapter_error(err: AdapterError, agent: Option<AgentId>) -> SandboxError 
     }
 }
 
-fn normalize_payload_for_agent(agent: AgentId, payload: Value) -> Value {
-    if agent != AgentId::Pi {
+fn normalize_payload_for_agent(agent: &AgentTarget, payload: Value) -> Value {
+    if agent.builtin() != Some(AgentId::Pi) {
         return payload;
     }
 
@@ -602,8 +652,8 @@ async fn annotate_agent_stderr(mut value: Value, runtime: &AdapterRuntime) -> Va
     value
 }
 
-fn annotate_agent_error(agent: AgentId, mut value: Value) -> Value {
-    if agent != AgentId::Pi {
+fn annotate_agent_error(agent: &AgentTarget, mut value: Value) -> Value {
+    if agent.builtin() != Some(AgentId::Pi) {
         return value;
     }
 
@@ -649,4 +699,29 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acp_dispatch_rejects_unknown_bootstrap_agent() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let manager = Arc::new(AgentManager::new(temp_dir.path()).expect("agent manager"));
+        let runtime = AcpProxyRuntime::new(manager);
+
+        let err = futures::executor::block_on(AcpDispatch::post(
+            &runtime,
+            "server-unknown",
+            Some("not-registered"),
+            serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" }),
+        ))
+        .expect_err("unknown bootstrap_agent should fail");
+
+        assert!(
+            err.contains("unsupported agent: not-registered"),
+            "unexpected error: {err}"
+        );
+    }
 }
