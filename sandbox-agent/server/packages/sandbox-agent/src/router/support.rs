@@ -103,12 +103,14 @@ pub(super) fn credentials_available_for(
     agent: AgentId,
     has_anthropic: bool,
     has_openai: bool,
+    has_agy: bool,
 ) -> bool {
     match agent {
         AgentId::Claude | AgentId::Amp => has_anthropic,
         AgentId::Codex => has_openai,
         AgentId::Opencode => has_anthropic || has_openai,
         AgentId::Pi | AgentId::Cursor => true,
+        AgentId::Agy => has_agy,
         AgentId::Mock => true,
     }
 }
@@ -139,12 +141,18 @@ pub(super) fn fallback_config_options(agent: AgentId) -> Vec<Value> {
             "../../../../../scripts/agent-configs/resources/cursor.json"
         ))
     });
+    static AGY: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {
+        parse_agent_config(include_str!(
+            "../../../../../scripts/agent-configs/resources/agy.json"
+        ))
+    });
 
     match agent {
         AgentId::Claude => CLAUDE.clone(),
         AgentId::Codex => CODEX.clone(),
         AgentId::Opencode => OPENCODE.clone(),
         AgentId::Cursor => CURSOR.clone(),
+        AgentId::Agy => AGY.clone(),
         // Amp returns empty configOptions from session/new but exposes modes via
         // the `modes` field. The model is hardcoded. Modes discovered from ACP
         // session/new response (amp-acp v0.7.0).
@@ -423,6 +431,26 @@ pub(super) fn agent_capabilities_for(agent: AgentId) -> AgentCapabilities {
             item_started: true,
             shared_process: false,
         },
+        AgentId::Agy => AgentCapabilities {
+            plan_mode: true,
+            permissions: true,
+            questions: false,
+            tool_calls: true,
+            tool_results: true,
+            text_messages: true,
+            images: true,
+            file_attachments: true,
+            session_lifecycle: true,
+            error_events: true,
+            reasoning: true,
+            status: false,
+            command_execution: true,
+            file_changes: true,
+            mcp_tools: true,
+            streaming_deltas: true,
+            item_started: true,
+            shared_process: false,
+        },
         AgentId::Mock => AgentCapabilities {
             plan_mode: true,
             permissions: true,
@@ -636,10 +664,12 @@ pub(super) fn build_provider_payload_for_opencode(_state: &Arc<AppState>) -> Val
         AgentId::Opencode,
         AgentId::Pi,
         AgentId::Cursor,
+        AgentId::Agy,
     ];
 
     let has_anthropic = std::env::var("ANTHROPIC_API_KEY").is_ok();
     let has_openai = std::env::var("OPENAI_API_KEY").is_ok();
+    let has_agy = has_agy_credentials(&CredentialExtractionOptions::new());
 
     let mut all_providers = Vec::new();
     let mut defaults = serde_json::Map::new();
@@ -693,7 +723,9 @@ pub(super) fn build_provider_payload_for_opencode(_state: &Arc<AppState>) -> Val
 
         defaults.insert(agent_str.to_string(), json!(current_value));
 
-        if agent == AgentId::Mock || credentials_available_for(agent, has_anthropic, has_openai) {
+        if agent == AgentId::Mock
+            || credentials_available_for(agent, has_anthropic, has_openai, has_agy)
+        {
             connected.push(json!(agent_str));
         }
 
@@ -721,6 +753,7 @@ fn agent_display_name(agent: AgentId) -> &'static str {
         AgentId::Opencode => "OpenCode",
         AgentId::Pi => "Pi",
         AgentId::Cursor => "Cursor Agent",
+        AgentId::Agy => "Antigravity",
     }
 }
 

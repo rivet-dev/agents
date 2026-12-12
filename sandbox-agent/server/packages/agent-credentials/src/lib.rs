@@ -318,6 +318,34 @@ pub fn extract_all_credentials(options: &CredentialExtractionOptions) -> Extract
         });
     }
 
+    if let Some(value) = std::env::var("GEMINI_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        result.other.insert(
+            "google".to_string(),
+            ProviderCredentials {
+                api_key: value,
+                source: "environment".to_string(),
+                auth_type: AuthType::ApiKey,
+                provider: "google".to_string(),
+            },
+        );
+    } else if let Some(value) = std::env::var("GOOGLE_API_KEY")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        result.other.insert(
+            "google".to_string(),
+            ProviderCredentials {
+                api_key: value,
+                source: "environment".to_string(),
+                auth_type: AuthType::ApiKey,
+                provider: "google".to_string(),
+            },
+        );
+    }
+
     if result.anthropic.is_none() {
         result.anthropic = extract_amp_credentials(options);
     }
@@ -343,6 +371,63 @@ pub fn extract_all_credentials(options: &CredentialExtractionOptions) -> Extract
     }
 
     result
+}
+
+pub fn has_agy_credentials(options: &CredentialExtractionOptions) -> bool {
+    if std::env::var("GEMINI_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+        || std::env::var("GOOGLE_API_KEY").is_ok_and(|v| !v.trim().is_empty())
+    {
+        return true;
+    }
+
+    if !options.include_oauth {
+        return false;
+    }
+
+    let home_dir = options.home_dir.clone().unwrap_or_else(default_home_dir);
+    let mut candidate_paths = vec![
+        home_dir
+            .join(".config")
+            .join("antigravity")
+            .join("credential-user-scope"),
+        home_dir
+            .join(".gemini")
+            .join("antigravity-cli")
+            .join("antigravity-oauth-token"),
+    ];
+
+    if options.home_dir.is_none() {
+        if let Some(xdg_config_home) = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            candidate_paths.push(
+                xdg_config_home
+                    .join("antigravity")
+                    .join("credential-user-scope"),
+            );
+        }
+    }
+
+    candidate_paths
+        .into_iter()
+        .any(|path| is_non_empty_credential_file(&path))
+}
+
+fn is_non_empty_credential_file(path: &Path) -> bool {
+    let Ok(metadata) = fs::metadata(path) else {
+        return false;
+    };
+    if !metadata.is_file() || metadata.len() == 0 {
+        return false;
+    }
+    match fs::read(path) {
+        Ok(bytes) => match std::str::from_utf8(&bytes) {
+            Ok(text) => !text.trim().is_empty(),
+            Err(_) => !bytes.is_empty(),
+        },
+        Err(_) => false,
+    }
 }
 
 pub fn get_anthropic_api_key(options: &CredentialExtractionOptions) -> Option<String> {
@@ -406,12 +491,16 @@ mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    const ANTHROPIC_ENV_KEYS: [&str; 5] = [
+    const ANTHROPIC_ENV_KEYS: [&str; 9] = [
         "ANTHROPIC_API_KEY",
         "CLAUDE_API_KEY",
         "CLAUDE_CODE_OAUTH_TOKEN",
         "ANTHROPIC_AUTH_TOKEN",
         "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "XDG_CONFIG_HOME",
+        "HOME",
     ];
 
     fn with_env(mutations: &[(&str, Option<&str>)], test_fn: impl FnOnce()) {
@@ -521,6 +610,146 @@ mod tests {
 
                 assert_eq!(anthropic.api_key, "sk-ant-priority");
                 assert_eq!(anthropic.auth_type, AuthType::ApiKey);
+            },
+        );
+    }
+
+    #[test]
+    fn has_agy_credentials_detects_env_keys_and_local_oauth_files() {
+        with_env(
+            &[
+                ("GEMINI_API_KEY", Some("   ")),
+                ("GOOGLE_API_KEY", Some("\t\n")),
+            ],
+            || {
+                let home = empty_home_dir();
+                let options = CredentialExtractionOptions {
+                    home_dir: Some(home.clone()),
+                    include_oauth: true,
+                };
+                assert!(
+                    !has_agy_credentials(&options),
+                    "whitespace-only env vars should not count as credentials"
+                );
+
+                // Directory with target file name must not count as credentials.
+                let scope_path = home
+                    .join(".config")
+                    .join("antigravity")
+                    .join("credential-user-scope");
+                fs::create_dir_all(&scope_path).expect("create directory at scope path");
+                assert!(
+                    !has_agy_credentials(&options),
+                    "directory at credential path must return false"
+                );
+                fs::remove_dir(&scope_path).expect("remove dir at scope path");
+
+                // Empty file and whitespace-only file must not count as credentials.
+                fs::write(&scope_path, "").expect("write empty file");
+                assert!(
+                    !has_agy_credentials(&options),
+                    "empty file must return false"
+                );
+                fs::write(&scope_path, "   \n\t ").expect("write whitespace file");
+                assert!(
+                    !has_agy_credentials(&options),
+                    "whitespace-only file must return false"
+                );
+
+                // Non-empty credential file succeeds when include_oauth is true.
+                fs::write(&scope_path, "default").expect("write credential scope");
+                assert!(has_agy_credentials(&options));
+
+                let no_oauth = CredentialExtractionOptions {
+                    home_dir: Some(home.clone()),
+                    include_oauth: false,
+                };
+                assert!(!has_agy_credentials(&no_oauth));
+            },
+        );
+
+        // GOOGLE_API_KEY fallback and env precedence over opencode auth.json.
+        with_env(
+            &[
+                ("GEMINI_API_KEY", None),
+                ("GOOGLE_API_KEY", Some("test-google-key")),
+            ],
+            || {
+                let home = empty_home_dir();
+                let opencode_dir = home.join(".local").join("share").join("opencode");
+                fs::create_dir_all(&opencode_dir).expect("create opencode dir");
+                fs::write(
+                    opencode_dir.join("auth.json"),
+                    r#"{"google":{"type":"api","key":"disk-google-key"}}"#,
+                )
+                .expect("write opencode auth");
+
+                let options = CredentialExtractionOptions {
+                    home_dir: Some(home),
+                    include_oauth: false,
+                };
+                assert!(has_agy_credentials(&options));
+
+                let creds = extract_all_credentials(&options);
+                let google = creds
+                    .other
+                    .get("google")
+                    .expect("expected google credentials from GOOGLE_API_KEY");
+                assert_eq!(google.api_key, "test-google-key");
+                assert_eq!(google.source, "environment");
+                assert_eq!(google.auth_type, AuthType::ApiKey);
+            },
+        );
+
+        // GEMINI_API_KEY takes precedence over GOOGLE_API_KEY and disk config.
+        with_env(
+            &[
+                ("GEMINI_API_KEY", Some("test-gemini-key")),
+                ("GOOGLE_API_KEY", Some("test-google-key")),
+            ],
+            || {
+                let home = empty_home_dir();
+                let options = CredentialExtractionOptions {
+                    home_dir: Some(home),
+                    include_oauth: false,
+                };
+                assert!(has_agy_credentials(&options));
+
+                let creds = extract_all_credentials(&options);
+                let google = creds
+                    .other
+                    .get("google")
+                    .expect("expected google credentials from GEMINI_API_KEY");
+                assert_eq!(google.api_key, "test-gemini-key");
+                assert_eq!(google.source, "environment");
+                assert_eq!(google.auth_type, AuthType::ApiKey);
+            },
+        );
+
+        // XDG_CONFIG_HOME detection when options.home_dir is None.
+        let fake_home = empty_home_dir();
+        let fake_xdg = empty_home_dir();
+        let fake_home_str = fake_home.to_string_lossy().to_string();
+        let fake_xdg_str = fake_xdg.to_string_lossy().to_string();
+        with_env(
+            &[
+                ("GEMINI_API_KEY", None),
+                ("GOOGLE_API_KEY", None),
+                ("HOME", Some(fake_home_str.as_str())),
+                ("XDG_CONFIG_HOME", Some(fake_xdg_str.as_str())),
+            ],
+            || {
+                let options = CredentialExtractionOptions {
+                    home_dir: None,
+                    include_oauth: true,
+                };
+                assert!(!has_agy_credentials(&options));
+
+                let xdg_agy = fake_xdg.join("antigravity");
+                fs::create_dir_all(&xdg_agy).expect("create xdg antigravity dir");
+                fs::write(xdg_agy.join("credential-user-scope"), "default")
+                    .expect("write xdg credential scope");
+                assert!(has_agy_credentials(&options));
             },
         );
     }
