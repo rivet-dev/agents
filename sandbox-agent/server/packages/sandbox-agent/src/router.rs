@@ -21,7 +21,7 @@ use sandbox_agent_agent_management::agents::{
     AgentId, AgentManager, InstallOptions, InstallResult, InstallSource, InstalledArtifactKind,
 };
 use sandbox_agent_agent_management::credentials::{
-    extract_all_credentials, CredentialExtractionOptions,
+    extract_all_credentials, has_agy_credentials, CredentialExtractionOptions,
 };
 use sandbox_agent_error::{ErrorType, ProblemDetails, SandboxError};
 use sandbox_agent_opencode_adapter::{build_opencode_router, OpenCodeAdapterConfig};
@@ -1492,8 +1492,11 @@ async fn get_v1_agents(
     State(state): State<Arc<AppState>>,
     Query(query): Query<AgentsQuery>,
 ) -> Result<Json<AgentListResponse>, ApiError> {
-    let credentials = tokio::task::spawn_blocking(move || {
-        extract_all_credentials(&CredentialExtractionOptions::new())
+    let (credentials, has_agy) = tokio::task::spawn_blocking(move || {
+        let options = CredentialExtractionOptions::new();
+        let credentials = extract_all_credentials(&options);
+        let has_agy = has_agy_credentials(&options);
+        (credentials, has_agy)
     })
     .await
     .map_err(|err| SandboxError::StreamError {
@@ -1519,7 +1522,8 @@ async fn get_v1_agents(
     for agent_id in AgentId::all().iter().copied() {
         let capabilities = agent_capabilities_for(agent_id);
         let installed = state.agent_manager().is_installed(agent_id);
-        let credentials_available = credentials_available_for(agent_id, has_anthropic, has_openai);
+        let credentials_available =
+            credentials_available_for(agent_id, has_anthropic, has_openai, has_agy);
 
         let server_status = active_by_agent.get(&agent_id).map(|created_times| {
             let uptime_ms = created_times
@@ -1634,8 +1638,11 @@ async fn get_v1_agent(
         agent: agent.clone(),
     })?;
 
-    let credentials = tokio::task::spawn_blocking(move || {
-        extract_all_credentials(&CredentialExtractionOptions::new())
+    let (credentials, has_agy) = tokio::task::spawn_blocking(move || {
+        let options = CredentialExtractionOptions::new();
+        let credentials = extract_all_credentials(&options);
+        let has_agy = has_agy_credentials(&options);
+        (credentials, has_agy)
     })
     .await
     .map_err(|err| SandboxError::StreamError {
@@ -1654,7 +1661,8 @@ async fn get_v1_agent(
 
     let capabilities = agent_capabilities_for(agent_id);
     let installed = state.agent_manager().is_installed(agent_id);
-    let credentials_available = credentials_available_for(agent_id, has_anthropic, has_openai);
+    let credentials_available =
+        credentials_available_for(agent_id, has_anthropic, has_openai, has_agy);
 
     let server_status = if created_times.is_empty() {
         None

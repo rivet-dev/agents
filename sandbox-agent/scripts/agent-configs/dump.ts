@@ -19,6 +19,7 @@
  *   OpenCode — OpenCode HTTP server (GET {base_url}/config/providers, fallback /provider).
  *             Model IDs formatted as {provider_id}/{model_id}. Modes hardcoded.
  *   Cursor  — `cursor-agent models` CLI command. Parses the text output.
+ *   Agy     — `agy acp` stdio JSON-RPC (`initialize` + `session/new` configOptions).
  *
  * Derivation of hardcoded values:
  *   When agents don't expose modes/thought levels through their model listing
@@ -73,6 +74,7 @@ const agentFilter: string[] = [];
 let opencodeUrl: string | undefined;
 let codexPath: string | undefined;
 let cursorPath: string | undefined;
+let agyPath: string | undefined;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--agent" && args[i + 1]) {
@@ -83,11 +85,13 @@ for (let i = 0; i < args.length; i++) {
     codexPath = args[++i];
   } else if (args[i] === "--cursor-path" && args[i + 1]) {
     cursorPath = args[++i];
+  } else if (args[i] === "--agy-path" && args[i + 1]) {
+    agyPath = args[++i];
   }
 }
 
 const RESOURCES_DIR = path.join(__dirname, "resources");
-const agents = agentFilter.length ? agentFilter : ["claude", "codex", "opencode", "cursor"];
+const agents = agentFilter.length ? agentFilter : ["claude", "codex", "opencode", "cursor", "agy"];
 
 async function main() {
   fs.mkdirSync(RESOURCES_DIR, { recursive: true });
@@ -106,6 +110,9 @@ async function main() {
           break;
         case "cursor":
           await dumpCursor();
+          break;
+        case "agy":
+          await dumpAgy();
           break;
         default:
           console.error(`Unknown agent: ${agent}`);
@@ -497,6 +504,161 @@ async function dumpCursor() {
     defaultModel: defaultModel ?? models[0]?.id ?? "auto",
     models,
   });
+}
+
+// ─── Agy (Antigravity) ────────────────────────────────────────────────────────
+
+interface AgyOptionItem {
+  value?: string;
+  name?: string;
+  description?: string;
+  options?: AgyOptionItem[];
+}
+
+function flattenConfigOptions(items: AgyOptionItem[] | undefined): Array<{
+  value: string;
+  name: string;
+  description?: string;
+}> {
+  const flattened: Array<{ value: string; name: string; description?: string }> = [];
+  for (const item of items ?? []) {
+    if (Array.isArray(item.options)) {
+      flattened.push(...flattenConfigOptions(item.options));
+    } else if (typeof item.value === "string" && item.value.length > 0) {
+      flattened.push({
+        value: item.value,
+        name: item.name ?? item.value,
+        ...(item.description ? { description: item.description } : {}),
+      });
+    }
+  }
+  return flattened;
+}
+
+async function readJsonRpcResponse(
+  rl: readline.Interface,
+  expectedId: number,
+  timeoutMs: number,
+  spawnErrorPromise: Promise<never>,
+): Promise<Record<string, unknown>> {
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const line = await Promise.race([readLineWithTimeout(rl, timeoutMs), spawnErrorPromise]);
+    let value: Record<string, unknown>;
+    try {
+      value = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    if (value.id === expectedId) {
+      return value;
+    }
+  }
+  throw new Error(`agy did not return JSON-RPC response for id ${expectedId}`);
+}
+
+async function dumpAgy() {
+  console.log("Fetching Antigravity (agy) config options...");
+  const binary = agyPath ?? findBinary("agy");
+  if (!binary) {
+    throw new Error("agy binary not found (set --agy-path or add to PATH)");
+  }
+  console.log(`  Using binary: ${binary}`);
+
+  const child = spawn(binary, ["acp"], {
+    stdio: ["pipe", "pipe", "ignore"],
+  });
+
+  const spawnErrorPromise = new Promise<never>((_, reject) => {
+    child.once("error", (err) => {
+      reject(new Error(`failed to spawn agy: ${err.message}`));
+    });
+  });
+  // Avoid unhandled rejection if dumpAgy finishes before an error event fires.
+  spawnErrorPromise.catch(() => {});
+
+  const rl = readline.createInterface({ input: child.stdout! });
+
+  try {
+    child.stdin!.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: 1,
+          clientCapabilities: {},
+        },
+      }) + "\n",
+    );
+    const initValue = await readJsonRpcResponse(rl, 1, 15_000, spawnErrorPromise);
+    if (initValue.error) {
+      throw new Error(`agy initialize error: ${JSON.stringify(initValue.error)}`);
+    }
+
+    child.stdin!.write(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "session/new",
+        params: {
+          cwd: process.cwd(),
+          mcpServers: [],
+        },
+      }) + "\n",
+    );
+
+    const sessionResponse = await readJsonRpcResponse(rl, 2, 15_000, spawnErrorPromise);
+    if (sessionResponse.error) {
+      throw new Error(`agy session/new error: ${JSON.stringify(sessionResponse.error)}`);
+    }
+    const sessionResult = sessionResponse.result as Record<string, unknown> | undefined;
+    if (!sessionResult) {
+      throw new Error("agy session/new returned no result");
+    }
+
+    const configOptions =
+      (sessionResult.configOptions as Array<{
+        id?: string;
+        category?: string;
+        currentValue?: string;
+        options?: AgyOptionItem[];
+      }>) ?? [];
+
+    const modelOpt = configOptions.find((opt) => opt.category === "model" || opt.id === "model");
+    const modeOpt = configOptions.find((opt) => opt.category === "mode" || opt.id === "mode");
+    const thoughtOpt = configOptions.find((opt) => opt.category === "thought_level" || opt.id === "thought_level");
+
+    const models: ModelEntry[] = flattenConfigOptions(modelOpt?.options).map((opt) => ({
+      id: opt.value,
+      name: opt.name,
+    }));
+    if (models.length === 0) {
+      throw new Error("agy session/new returned no models");
+    }
+
+    const modes: ModeEntry[] = flattenConfigOptions(modeOpt?.options).map((opt) => ({
+      id: opt.value,
+      name: opt.name,
+      ...(opt.description ? { description: opt.description } : {}),
+    }));
+    const thoughtLevels: ThoughtLevelEntry[] = flattenConfigOptions(thoughtOpt?.options).map((opt) => ({
+      id: opt.value,
+      name: opt.name,
+      ...(opt.description ? { description: opt.description } : {}),
+    }));
+
+    writeList("agy", {
+      defaultModel: modelOpt?.currentValue ?? models[0].id,
+      models,
+      ...(modes.length ? { defaultMode: modeOpt?.currentValue ?? modes[0].id, modes } : {}),
+      ...(thoughtLevels.length
+        ? { defaultThoughtLevel: thoughtOpt?.currentValue ?? thoughtLevels[0].id, thoughtLevels }
+        : {}),
+    });
+  } finally {
+    rl.close();
+    child.kill();
+  }
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────

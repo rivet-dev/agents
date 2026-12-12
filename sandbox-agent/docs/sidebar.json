@@ -115,6 +115,10 @@
             {
               "title": "Pi",
               "href": "/sandbox-agent/docs/agents/pi"
+            },
+            {
+              "title": "Antigravity",
+              "href": "/sandbox-agent/docs/agents/agy"
             }
           ]
         },

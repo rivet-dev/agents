@@ -3491,6 +3491,7 @@ fn provider_to_agent(provider_id: &str) -> String {
         "codex" => "codex".to_string(),
         "claude" => "claude".to_string(),
         "opencode" => "opencode".to_string(),
+        "agy" => "agy".to_string(),
         _ => "mock".to_string(),
     }
 }
@@ -3555,6 +3556,7 @@ fn default_model_for_provider(provider_id: &str) -> Option<&'static str> {
         "amp" => Some("smart"),
         "claude" => Some("default"),
         "codex" => Some("gpt-5"),
+        "agy" => Some("default"),
         _ => None,
     }
 }
@@ -3579,6 +3581,7 @@ fn default_for_agent(agent: &str) -> Option<(&'static str, &'static str)> {
         "amp" => Some(("amp", "smart")),
         "claude" => Some(("claude", "default")),
         "codex" => Some(("codex", "gpt-5")),
+        "agy" => Some(("agy", "default")),
         _ => None,
     }
 }
@@ -4360,4 +4363,16 @@ fn internal_error(message: String) -> Response {
         Json(json!({"errors":[{"message": message}]})),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_and_agent_mappings_include_agy() {
+        assert_eq!(provider_to_agent("agy"), "agy");
+        assert_eq!(default_model_for_provider("agy"), Some("default"));
+        assert_eq!(default_for_agent("agy"), Some(("agy", "default")));
+    }
 }

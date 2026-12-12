@@ -524,13 +524,80 @@ fn map_adapter_error(err: AdapterError, agent: Option<AgentId>) -> SandboxError 
 }
 
 fn normalize_payload_for_agent(agent: AgentId, payload: Value) -> Value {
-    if agent != AgentId::Pi {
-        return payload;
+    match agent {
+        // Pi's ACP adapter is stricter than other adapters for a couple of bootstrap
+        // fields. Normalize here so older/raw ACP clients still work against Pi.
+        AgentId::Pi => normalize_pi_payload(payload),
+        // Antigravity's ACP server parses protocolVersion as an integer and rejects
+        // string ("1.0") or float (1.0) values.
+        AgentId::Agy => normalize_agy_payload(payload),
+        _ => payload,
+    }
+}
+
+fn normalize_agy_payload(mut payload: Value) -> Value {
+    let method = payload
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+
+    match method {
+        "initialize" => {
+            if let Some(protocol) = payload.pointer_mut("/params/protocolVersion") {
+                let integer = match protocol {
+                    Value::String(raw) => parse_json_integer(raw),
+                    Value::Number(num) if num.as_i64().is_none() && num.as_u64().is_none() => {
+                        num.as_f64().and_then(f64_to_exact_i64).map(Number::from)
+                    }
+                    _ => None,
+                };
+                if let Some(number) = integer {
+                    *protocol = Value::Number(number);
+                }
+            }
+        }
+        "session/new" => {
+            if let Some(params) = payload.get_mut("params").and_then(Value::as_object_mut) {
+                params
+                    .entry("mcpServers".to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+            }
+        }
+        _ => {}
     }
 
-    // Pi's ACP adapter is stricter than other adapters for a couple of bootstrap
-    // fields. Normalize here so older/raw ACP clients still work against Pi.
-    normalize_pi_payload(payload)
+    payload
+}
+
+fn f64_to_exact_i64(value: f64) -> Option<i64> {
+    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0; // -(2^63)
+    const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63
+    if value.is_finite()
+        && value.fract() == 0.0
+        && (I64_MIN_F64..I64_MAX_EXCLUSIVE_F64).contains(&value)
+    {
+        Some(value as i64)
+    } else {
+        None
+    }
+}
+
+fn parse_json_integer(raw: &str) -> Option<Number> {
+    let trimmed = raw.trim();
+
+    if let Ok(unsigned) = trimmed.parse::<u64>() {
+        return Some(Number::from(unsigned));
+    }
+
+    if let Ok(signed) = trimmed.parse::<i64>() {
+        return Some(Number::from(signed));
+    }
+
+    trimmed
+        .parse::<f64>()
+        .ok()
+        .and_then(f64_to_exact_i64)
+        .map(Number::from)
 }
 
 fn normalize_pi_payload(mut payload: Value) -> Value {
@@ -649,4 +716,130 @@ fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn normalize_agy_payload_converts_string_and_float_protocol_version_to_int() {
+        let from_str = normalize_payload_for_agent(
+            AgentId::Agy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "1.0",
+                    "clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(from_str["params"]["protocolVersion"].as_i64(), Some(1));
+
+        let from_float = normalize_payload_for_agent(
+            AgentId::Agy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1.0,
+                    "clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(from_float["params"]["protocolVersion"].as_i64(), Some(1));
+
+        let from_int = normalize_payload_for_agent(
+            AgentId::Agy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1,
+                    "clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(from_int["params"]["protocolVersion"].as_i64(), Some(1));
+
+        let fractional = normalize_payload_for_agent(
+            AgentId::Agy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1.5,
+                    "clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(fractional["params"]["protocolVersion"].as_f64(), Some(1.5));
+
+        let non_numeric = normalize_payload_for_agent(
+            AgentId::Agy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "abc",
+                    "clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(
+            non_numeric["params"]["protocolVersion"].as_str(),
+            Some("abc")
+        );
+
+        let huge_float = normalize_payload_for_agent(
+            AgentId::Agy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 1e30,
+                    "clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(huge_float["params"]["protocolVersion"].as_f64(), Some(1e30));
+
+        let huge_string = normalize_payload_for_agent(
+            AgentId::Agy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "1e30",
+                    "clientCapabilities": {}
+                }
+            }),
+        );
+        assert_eq!(
+            huge_string["params"]["protocolVersion"].as_str(),
+            Some("1e30")
+        );
+
+        let session_new = normalize_payload_for_agent(
+            AgentId::Agy,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "session/new",
+                "params": {
+                    "cwd": "/tmp"
+                }
+            }),
+        );
+        assert_eq!(session_new["params"]["mcpServers"], json!([]));
+    }
 }

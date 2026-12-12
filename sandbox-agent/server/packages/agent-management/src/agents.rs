@@ -26,6 +26,7 @@ pub enum AgentId {
     Amp,
     Pi,
     Cursor,
+    Agy,
     Mock,
 }
 
@@ -38,6 +39,7 @@ impl AgentId {
             AgentId::Amp => "amp",
             AgentId::Pi => "pi",
             AgentId::Cursor => "cursor",
+            AgentId::Agy => "agy",
             AgentId::Mock => "mock",
         }
     }
@@ -50,6 +52,7 @@ impl AgentId {
             AgentId::Amp => "amp",
             AgentId::Pi => "pi",
             AgentId::Cursor => "cursor-agent",
+            AgentId::Agy => "agy",
             AgentId::Mock => "mock",
         }
     }
@@ -62,6 +65,7 @@ impl AgentId {
             "amp" => Some(AgentId::Amp),
             "pi" => Some(AgentId::Pi),
             "cursor" => Some(AgentId::Cursor),
+            "agy" => Some(AgentId::Agy),
             "mock" => Some(AgentId::Mock),
             _ => None,
         }
@@ -75,6 +79,7 @@ impl AgentId {
             AgentId::Amp,
             AgentId::Pi,
             AgentId::Cursor,
+            AgentId::Agy,
             AgentId::Mock,
         ]
     }
@@ -87,6 +92,7 @@ impl AgentId {
             AgentId::Amp => Some("amp-acp"),
             AgentId::Pi => Some("pi-acp"),
             AgentId::Cursor => Some("cursor-agent-acp"),
+            AgentId::Agy => None,
             AgentId::Mock => None,
         }
     }
@@ -99,12 +105,16 @@ impl AgentId {
             AgentId::Amp => Some("amp-acp"),
             AgentId::Pi => Some("pi-acp"),
             AgentId::Cursor => Some("cursor-agent-acp"),
+            AgentId::Agy => Some("agy"),
             AgentId::Mock => None,
         }
     }
 
     fn native_required(self) -> bool {
-        matches!(self, AgentId::Claude | AgentId::Codex | AgentId::Opencode)
+        matches!(
+            self,
+            AgentId::Claude | AgentId::Codex | AgentId::Opencode | AgentId::Agy
+        )
     }
 
     fn unstable_enabled(self) -> bool {
@@ -450,6 +460,36 @@ impl AgentManager {
             return Ok(spec);
         }
 
+        if agent == AgentId::Agy {
+            let native =
+                self.resolve_binary(agent)
+                    .map_err(|_| {
+                        AgentError::AgentProcessNotFound {
+                    agent,
+                    hint: Some(
+                        "install the Antigravity CLI (`agy`) so that `agy` is available on PATH"
+                            .to_string(),
+                    ),
+                }
+                    })?;
+            let spec = AgentProcessLaunchSpec {
+                program: native,
+                args: vec!["acp".to_string()],
+                env: HashMap::new(),
+                source: InstallSource::LocalPath,
+                version: None,
+            };
+            tracing::info!(
+                agent = agent.as_str(),
+                source = ?spec.source,
+                program = %spec.program.display(),
+                args = ?spec.args,
+                total_ms = elapsed_ms(started),
+                "agent_manager.resolve_agent_process: resolved agy native"
+            );
+            return Ok(spec);
+        }
+
         if let Some(bin) = agent.agent_process_binary_hint().and_then(find_in_path) {
             let args = if agent == AgentId::Opencode {
                 vec!["acp".to_string()]
@@ -536,6 +576,17 @@ impl AgentManager {
             AgentId::Pi | AgentId::Cursor => {
                 return Ok(None);
             }
+            AgentId::Agy => {
+                if self.native_installed(agent) {
+                    return Ok(None);
+                }
+                return Err(AgentError::ManualInstallRequired {
+                    agent,
+                    instructions:
+                        "install the Antigravity CLI (`agy`) so that `agy` is available on PATH"
+                            .to_string(),
+                });
+            }
             AgentId::Mock => {
                 write_text_file(&path, "#!/usr/bin/env sh\nexit 0\n")?;
             }
@@ -592,6 +643,23 @@ impl AgentManager {
                 "agent_manager.install_agent_process: installed builtin launcher"
             );
             return Ok(Some(artifact));
+        }
+
+        if agent == AgentId::Agy {
+            if self.resolve_binary(agent).is_ok() {
+                tracing::info!(
+                    agent = agent.as_str(),
+                    total_ms = elapsed_ms(started),
+                    "agent_manager.install_agent_process: agy uses built-in native acp subcommand"
+                );
+                return Ok(None);
+            }
+            return Err(AgentError::ManualInstallRequired {
+                agent,
+                instructions:
+                    "install the Antigravity CLI (`agy`) so that `agy` is available on PATH"
+                        .to_string(),
+            });
         }
 
         if let Some(artifact) = self.install_agent_process_from_registry(agent, options)? {
@@ -690,6 +758,13 @@ impl AgentManager {
             return None;
         }
         if launcher.exists() {
+            return Some(AgentProcessStatus {
+                source: InstallSource::LocalPath,
+                version: None,
+            });
+        }
+
+        if agent == AgentId::Agy && self.binary_path(agent).exists() {
             return Some(AgentProcessStatus {
                 source: InstallSource::LocalPath,
                 version: None,
@@ -964,6 +1039,11 @@ pub enum AgentError {
         "npm is required to install {agent}. install npm, then run step 3: `sandbox-agent install-agent {agent}`"
     )]
     MissingNpm { agent: AgentId },
+    #[error("{agent} is not installed; {instructions}")]
+    ManualInstallRequired {
+        agent: AgentId,
+        instructions: String,
+    },
 }
 
 /// Looks up the pinned adapter entry from `adapters.json` for the given agent ID.
@@ -1776,7 +1856,12 @@ exit 0
         fs::create_dir_all(temp_dir.path().join("agent_processes"))
             .expect("create agent processes dir");
 
-        for agent in [AgentId::Claude, AgentId::Codex, AgentId::Opencode] {
+        for agent in [
+            AgentId::Claude,
+            AgentId::Codex,
+            AgentId::Opencode,
+            AgentId::Agy,
+        ] {
             fs::write(manager.binary_path(agent), b"stub").expect("write native binary");
             fs::write(manager.agent_process_path(agent), b"stub")
                 .expect("write agent process launcher");
@@ -1794,6 +1879,7 @@ exit 0
             AgentId::Opencode,
             AgentId::Pi,
             AgentId::Cursor,
+            AgentId::Agy,
             AgentId::Mock,
         ] {
             let result = manager
@@ -2128,5 +2214,101 @@ exit 0
             result2.already_installed,
             "cursor re-install should be idempotent"
         );
+    }
+
+    #[test]
+    fn agy_resolves_native_binary_with_acp_subcommand() {
+        let _env_lock = env_lock().lock().expect("env lock");
+
+        let temp_dir = tempfile::tempdir().expect("create tempdir");
+        let empty_bin_dir = temp_dir.path().join("empty_bin");
+        fs::create_dir_all(&empty_bin_dir).expect("create empty bin dir");
+        let empty_path = std::env::join_paths([&empty_bin_dir]).expect("join PATH");
+        let _path_guard = EnvVarGuard::set("PATH", &empty_path);
+
+        let manager = AgentManager::with_platform(temp_dir.path(), Platform::LinuxX64);
+        assert!(!manager.is_installed(AgentId::Agy));
+
+        let err = manager
+            .install(AgentId::Agy, InstallOptions::default())
+            .expect_err("missing agy binary should return ManualInstallRequired");
+        match err {
+            AgentError::ManualInstallRequired { agent, .. } => assert_eq!(agent, AgentId::Agy),
+            other => panic!("expected ManualInstallRequired, got {other:?}"),
+        }
+
+        // Install stub agy binary in install_dir (exits non-zero on --help to ensure
+        // reinstall does not invoke verify_command or write a wrapper launcher).
+        let stub_agy = manager.binary_path(AgentId::Agy);
+        write_exec(
+            &stub_agy,
+            "#!/bin/sh\nif [ \"${1:-}\" = \"--version\" ]; then\n  echo \"1.5.29\"\n  exit 0\nfi\nexit 1\n",
+        );
+
+        assert!(manager.is_installed(AgentId::Agy));
+        assert_eq!(
+            manager.version(AgentId::Agy).expect("read agy version"),
+            Some("1.5.29".to_string())
+        );
+
+        let spec = manager
+            .resolve_agent_process(AgentId::Agy)
+            .expect("resolve agy from install_dir");
+        assert_eq!(spec.program, stub_agy);
+        assert_eq!(spec.args, vec!["acp".to_string()]);
+        assert_eq!(spec.source, InstallSource::LocalPath);
+
+        let install_res = manager
+            .install(AgentId::Agy, InstallOptions::default())
+            .expect("install should be idempotent when agy exists");
+        assert!(install_res.already_installed);
+        assert!(install_res.artifacts.is_empty());
+
+        let reinstall_res = manager
+            .install(
+                AgentId::Agy,
+                InstallOptions {
+                    reinstall: true,
+                    version: None,
+                    agent_process_version: None,
+                },
+            )
+            .expect("reinstall should succeed without creating a wrapper launcher");
+        assert!(reinstall_res.already_installed);
+        assert!(reinstall_res.artifacts.is_empty());
+        assert!(
+            !manager.agent_process_path(AgentId::Agy).exists(),
+            "agy reinstall must not write an agent_processes/agy-acp wrapper"
+        );
+    }
+
+    #[test]
+    fn agy_resolves_from_path_with_acp_subcommand() {
+        let _env_lock = env_lock().lock().expect("env lock");
+
+        let temp_dir = tempfile::tempdir().expect("create tempdir");
+        let bin_dir = temp_dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).expect("create bin dir");
+        let path_agy = bin_dir.join("agy");
+        write_exec(&path_agy, "#!/usr/bin/env sh\necho \"1.5.29\"\nexit 0\n");
+
+        let combined_path = std::env::join_paths([&bin_dir]).expect("join PATH");
+        let _path_guard = EnvVarGuard::set("PATH", &combined_path);
+
+        let install_dir = temp_dir.path().join("install");
+        let manager = AgentManager::with_platform(&install_dir, Platform::LinuxX64);
+
+        assert!(manager.is_installed(AgentId::Agy));
+        let spec = manager
+            .resolve_agent_process(AgentId::Agy)
+            .expect("resolve agy from PATH");
+        assert_eq!(spec.program, path_agy);
+        assert_eq!(spec.args, vec!["acp".to_string()]);
+        assert_eq!(spec.source, InstallSource::LocalPath);
+
+        assert_eq!(AgentId::parse("agy"), Some(AgentId::Agy));
+        assert_eq!(AgentId::Agy.as_str(), "agy");
+        assert_eq!(AgentId::Agy.binary_name(), "agy");
+        assert!(AgentId::all().contains(&AgentId::Agy));
     }
 }
