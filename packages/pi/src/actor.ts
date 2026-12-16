@@ -151,7 +151,7 @@ export type PiToolContext<
 /** The Pi options with `tools`, `hooks`, and `onAnswer` typed to get the actor's context. */
 type PiConfigOptions<TContext, TTools> = Omit<
 	PiOptions,
-	"tools" | "hooks" | "onAnswer"
+	"tools" | "hooks" | "onAnswer" | "onHarnessOpen"
 > & {
 	/**
 	 * Tools defined like actions, by name. `execute(c, args, api, context)`
@@ -167,6 +167,14 @@ type PiConfigOptions<TContext, TTools> = Omit<
 	 * leaves the run as it is.
 	 */
 	onAnswer?: (c: TContext, answer: PiAnswer) => void | Promise<void>;
+	/**
+	 * Runs before every harness open finishes: on wake, on a lazy open from a
+	 * call, and after a failed session is replaced. Use it to prepare the
+	 * actor's data with `harness` before retained work resumes. The harness
+	 * does not resume and callers cannot use it while this runs. If it
+	 * rejects, the open fails and the harness does not resume.
+	 */
+	onHarnessOpen?: (c: TContext, harness: Harness) => void | Promise<void>;
 };
 
 /** Ordinary actor config plus the Pi Durable options. The app's actions, lifecycle hooks, Pi tools, and Pi hooks get `c.pi`. */
@@ -223,6 +231,7 @@ const piOptionKeys = [
 	"sandbox",
 	"documents",
 	"onAnswer",
+	"onHarnessOpen",
 ] as const satisfies readonly (keyof PiOptions)[];
 
 /**
@@ -355,11 +364,9 @@ export function pi<
 				exposePi(c);
 				return userOnWake?.(c);
 			}
-			try {
-				await userOnWake?.(c);
-			} finally {
-				await resumeOnWake(c, open);
-			}
+			// If the app's initialization rejects, do not resume the harness.
+			await userOnWake?.(c);
+			await resumeOnWake(c, open);
 		},
 		run: withPiRun(actorConfig.run),
 		onBeforeActionResponse: withPi(actorConfig.onBeforeActionResponse),
