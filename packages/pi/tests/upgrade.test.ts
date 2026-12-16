@@ -12,6 +12,7 @@ import {
 	defineTool,
 	ROOT_CONVERSATION_ID,
 } from "@earendil-works/pi-durable";
+import { CURRENT_SQLITE_SCHEMA_VERSION } from "@earendil-works/pi-durable/storage/sqlite";
 import { CodingTools } from "@earendil-works/pi-durable/tools";
 import { obj } from "@earendil-works/pi-schema";
 import type { SandboxProvider } from "@rivet-dev/sandbox-adapter";
@@ -231,13 +232,13 @@ function buildRegistry(mock: MockModel, root: string) {
 		}) => {
 			await c.db.execute("UPDATE pi_durable_schema SET version = version + 1");
 		},
-		// What a newer Pi Durable stores, as pi.live version 3 is to Pi 1.4. Pi stores a document's kind as JSON.
+		// What a newer Pi Durable stores, as pi.live version 3 is to Pi 1.4.
 		bumpLiveDocument: async (c: {
 			db: { execute: (sql: string) => Promise<unknown> };
 		}) => {
 			await c.db.execute(
 				`UPDATE pi_document_revisions SET version = version + 1
-				 WHERE document_id IN (SELECT id FROM pi_documents WHERE kind = '"pi.live"')`,
+				 WHERE document_id IN (SELECT id FROM pi_documents WHERE kind = 'pi.live')`,
 			);
 		},
 		// What the earlier session-based pi() stored: its own session table and
@@ -521,7 +522,7 @@ describe("pi drain and upgrades", () => {
 			group: "user",
 			code: "pi_schema_too_new",
 			message: expect.stringMatching(
-				/schema version 3.*supports up to version 2/,
+				`schema version ${CURRENT_SQLITE_SCHEMA_VERSION + 1}.*supports up to version ${CURRENT_SQLITE_SCHEMA_VERSION}`,
 			),
 		});
 		await expect(handle.startJob()).rejects.toMatchObject({
