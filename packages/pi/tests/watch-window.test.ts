@@ -46,7 +46,7 @@ const agent = pi({
 		reopenAfterFailedCommit: async (c) => {
 			await c.db.execute(
 				`CREATE TRIGGER IF NOT EXISTS test_fail_poison BEFORE INSERT ON pi_documents
-				 WHEN NEW.kind = '"app.poison"' BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END`,
+				 WHEN NEW.kind = 'app.poison' BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END`,
 			);
 			try {
 				await c.pi.commit(async (tx) => {
