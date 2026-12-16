@@ -118,6 +118,14 @@ export interface PiOptions extends PiModelOptions {
 	 * leaves the run as it is.
 	 */
 	onAnswer?: PiOnAnswer;
+	/**
+	 * Runs before every harness open finishes: on wake, on a lazy open from a
+	 * call, and after a failed session is replaced. Use it to prepare the
+	 * actor's data with `harness` before retained work resumes. The harness
+	 * does not resume and callers cannot use it while this runs. If it
+	 * rejects, the open fails and the harness does not resume.
+	 */
+	onHarnessOpen?: (c: PiContext, harness: Harness) => void | Promise<void>;
 }
 
 /** `PiOptions` as `pi()` resolved them: the registry includes the app's `tools` and `hooks`. */
@@ -524,6 +532,8 @@ async function openHarness(
 			wake.end();
 			void dispatch(runtime, { kind: "ended", open });
 		});
+		// Runs before the host exposes the harness or resumes its retained work.
+		await options.onHarnessOpen?.(c, harness);
 		reportBlockedTasks(c, await harness.inspect(BACKGROUND_CONTEXT));
 		await reattachWatches(
 			c,

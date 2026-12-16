@@ -9,7 +9,7 @@ import {
 	ROOT_CONVERSATION_ID,
 } from "@earendil-works/pi-durable";
 import { obj } from "@earendil-works/pi-schema";
-import { setup } from "rivetkit";
+import { setup, UserError } from "rivetkit";
 import { setupTest } from "rivetkit/test";
 import { expect, test, vi } from "vitest";
 import { pi } from "../src/index.js";
@@ -448,9 +448,86 @@ const parkedPromptSleep = pi({
 	},
 });
 
+// What `openHook` saw each time its harness opened.
+const openHookRuns: { key: string; piError: string | undefined }[] = [];
+
+const openHook = pi({
+	...models,
+	registry: createRegistry(),
+	onHarnessOpen: async (c, harness) => {
+		let piError: string | undefined;
+		try {
+			void c.pi;
+		} catch (error) {
+			piError = (error as Error).message;
+		}
+		// The new harness is usable by the initializer.
+		await harness.inspect(BACKGROUND_CONTEXT);
+		openHookRuns.push({ key: c.key.join("/"), piError });
+	},
+	actions: {
+		closeHarness: async (c) => {
+			await c.pi.close(BACKGROUND_CONTEXT);
+		},
+	},
+});
+
+let rejectWake = false;
+let rejectingWakeCalls = 0;
+let rejectingWakeStepRuns = 0;
+
+const rejectingWake = pi({
+	...models,
+	registry: createRegistry(),
+	options: { sleepGracePeriod: 1_000, sleepTimeout: 500 },
+	onWake: () => {
+		rejectingWakeCalls += 1;
+		if (rejectWake) throw new UserError("wake init rejected");
+	},
+	onSleep: sleeps.record,
+	tools: {
+		step: {
+			description: "A step that runs until it is stopped",
+			parameters: obj({}),
+			replay: "safe",
+			async execute(_c, _args, _api, context) {
+				rejectingWakeStepRuns += 1;
+				if (rejectingWakeStepRuns === 1) {
+					await aborted(context.abortSignal);
+					context.abortSignal?.throwIfAborted();
+				}
+				return { output: [{ type: "text", text: "step done" }] };
+			},
+		},
+	},
+	actions: {
+		nap: (c) => {
+			c.sleep();
+		},
+	},
+});
+
+let rejectOpenHook = false;
+
+const rejectingOpen = pi({
+	...models,
+	registry: createRegistry(),
+	onHarnessOpen: async () => {
+		if (rejectOpenHook) throw new UserError("init rejected");
+	},
+	actions: {
+		closeHarness: async (c) => {
+			await c.pi.close(BACKGROUND_CONTEXT);
+		},
+	},
+});
+
 const registry = setup({
 	use: {
 		partialOpen,
+		openHook,
+		rejectingOpen,
+		rejectingWake,
 		farSleep,
 		drainFailure,
 		workOnSleep,
@@ -461,6 +538,88 @@ const registry = setup({
 		parkedPromptSleep,
 	},
 });
+
+test("onHarnessOpen runs before the harness is available on wake and on every later open", async (c) => {
+	openHookRuns.length = 0;
+	const { client } = await setupTest(c, registry);
+	const key = ["open-hook", randomUUID()];
+	const handle = client.openHook.getOrCreate(key);
+	const root = await handle.harness.root();
+	expect(await handle.prompt("say hello")).toMatchObject({
+		status: "done",
+		text: "Hi there!",
+	});
+	expect(openHookRuns).toEqual([
+		{
+			key: key.join("/"),
+			piError: "Pi Durable is opening; try again.",
+		},
+	]);
+
+	// Closing from inside the app opens a new harness; the initializer runs first again.
+	await handle.closeHarness();
+	expect(await handle.harness.root()).toEqual(root);
+	expect(openHookRuns).toHaveLength(2);
+	expect(openHookRuns[1]).toEqual(openHookRuns[0]);
+}, 60_000);
+
+test("a rejecting onHarnessOpen fails the open and a later call can open the harness", async (c) => {
+	rejectOpenHook = true;
+	try {
+		const { client } = await setupTest(c, registry);
+		const handle = client.rejectingOpen.getOrCreate([
+			"rejecting-open",
+			randomUUID(),
+		]);
+
+		await expect(handle.harness.root()).rejects.toThrow("init rejected");
+
+		rejectOpenHook = false;
+		const root = await handle.harness.root();
+
+		// A replacement harness after a failed session follows the same rule.
+		rejectOpenHook = true;
+		await handle.closeHarness();
+		await expect(handle.harness.root()).rejects.toThrow("init rejected");
+		rejectOpenHook = false;
+		expect(await handle.harness.root()).toEqual(root);
+	} finally {
+		rejectOpenHook = false;
+	}
+}, 60_000);
+
+test("a wake whose onWake rejects does not resume retained work", async (c) => {
+	rejectWake = false;
+	rejectingWakeCalls = 0;
+	rejectingWakeStepRuns = 0;
+	try {
+		const { client } = await setupTest(c, registry);
+		const key = ["rejecting-wake", randomUUID()];
+		const handle = client.rejectingWake.getOrCreate(key);
+		const root = await handle.harness.root();
+		await handle.conversation.submit(root.id, {
+			type: "input",
+			content: "run the step",
+		});
+		await vi.waitFor(() => expect(rejectingWakeStepRuns).toBe(1));
+		// Every wake from here calls onWake, which rejects.
+		const callsBeforeWake = rejectingWakeCalls;
+		rejectWake = true;
+		// The actor sleeps and stops the running step; the run stays stored.
+		await handle.nap();
+		await sleeps.waitFor(key, 1);
+
+		// The next wake rejects, and the retained step must not rerun.
+		await handle.harness.inspect().catch(() => {});
+		await vi.waitFor(() =>
+			expect(rejectingWakeCalls).toBeGreaterThan(callsBeforeWake),
+		);
+		await delay(1_500);
+		expect(rejectingWakeStepRuns).toBe(1);
+	} finally {
+		rejectWake = false;
+	}
+}, 60_000);
 
 test("a wake whose open fails after Pi Durable opened never runs the interrupted work in two harnesses", async (c) => {
 	const { client } = await setupTest(c, registry);
