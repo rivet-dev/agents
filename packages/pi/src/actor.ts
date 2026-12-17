@@ -8,6 +8,7 @@ import {
 	event,
 	type QueueSchemaConfig,
 	type Type,
+	type UniversalWebSocket,
 } from "rivetkit";
 import { db } from "rivetkit/db";
 import { createPiActions, type PiActions } from "./actions.js";
@@ -49,6 +50,7 @@ import {
 	type PiViewFrame,
 	unwatchConnection,
 } from "./watches.js";
+import { countWebSocketListenerCalls } from "./websocket-calls.js";
 
 /** Watch frames, sent only to the connection that asked. See `PiWatchEvents`. */
 export type PiEvents = {
@@ -318,6 +320,7 @@ export function pi<
 	};
 	const userOnWake = actorConfig.onWake;
 	const userOnDisconnect = withPi(actorConfig.onDisconnect);
+	const userOnWebSocket = actorConfig.onWebSocket;
 
 	// The config is built from untyped parts, so `actor()` cannot check it
 	// against the generics. The declared return type is the public contract.
@@ -364,7 +367,14 @@ export function pi<
 		run: withPiRun(actorConfig.run),
 		onBeforeActionResponse: withPi(actorConfig.onBeforeActionResponse),
 		onRequest: withPi(actorConfig.onRequest),
-		onWebSocket: withPi(actorConfig.onWebSocket),
+		onWebSocket: withPi(
+			userOnWebSocket &&
+				((c: PiContext, websocket: UniversalWebSocket) => {
+					// A socket outlives this hook, so its listeners count as calls too.
+					countWebSocketListenerCalls(piRuntime(c), websocket);
+					return userOnWebSocket(c, websocket);
+				}),
+		),
 		onConnect: withPi(actorConfig.onConnect),
 		onDisconnect: async (c: PiContext, conn: { id: string }) => {
 			// Shutdown runs onDisconnect in the same window as onSleep and
