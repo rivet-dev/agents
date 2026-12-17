@@ -130,6 +130,11 @@ export interface PiRuntime {
 	readonly options: ResolvedPiOptions;
 	/** Where Pi Durable stands in this generation. Only `dispatch` changes it. */
 	host: HostState;
+	/**
+	 * Set while the app's onWake runs. A harness opened meanwhile, also a
+	 * reopen after a failed commit, stays paused until `resumeOnWake`.
+	 */
+	onWakeRunning: boolean;
 	/** Calls using the harness. A sleep drains them, so it never closes under a call it admitted. */
 	calls: number;
 	/** Resolves at the next change of `host` or `calls`. */
@@ -151,6 +156,7 @@ export function createPiRuntime(options: ResolvedPiOptions): PiRuntime {
 	return {
 		options,
 		host: { kind: "idle" },
+		onWakeRunning: false,
 		calls: 0,
 		changed: Promise.withResolvers(),
 		sandbox: options.sandbox ? new SandboxSlot(options.sandbox) : undefined,
@@ -183,7 +189,7 @@ function dispatch(runtime: PiRuntime, event: HostEvent): Promise<void> {
 		case "none":
 			return Promise.resolve();
 		case "open":
-			void openInto(runtime, act.resume, act.after);
+			void openInto(runtime, act.after);
 			return Promise.resolve();
 		case "close":
 			return closeOpenHarness(act.open, runtime.watches, act.reason);
@@ -208,10 +214,12 @@ async function settled(runtime: PiRuntime): Promise<void> {
 	while (runtime.host.kind === "opening") await runtime.changed.promise;
 }
 
-/** Opens a harness and reports back as `opened` or `openFailed`. Never rejects. */
+/**
+ * Opens a harness and reports back as `opened` or `openFailed`, then resumes
+ * it unless the app's onWake is still running. Never rejects.
+ */
 async function openInto(
 	runtime: PiRuntime,
-	resume: boolean,
 	after: OpenHarness | undefined,
 ): Promise<void> {
 	let event: HostEvent;
@@ -239,7 +247,7 @@ async function openInto(
 	}
 	try {
 		await dispatch(runtime, event);
-		if (resume && event.kind === "opened") {
+		if (event.kind === "opened" && !runtime.onWakeRunning) {
 			await resumeIfOpen(runtime, event.open);
 		}
 	} catch (error) {
@@ -265,7 +273,6 @@ function backgroundContext(runtime: PiRuntime): PiContext {
  */
 async function admit<T>(
 	runtime: PiRuntime,
-	{ resume }: { resume: boolean },
 	use: (open: OpenHarness) => T,
 ): Promise<T> {
 	let waited = false;
@@ -279,10 +286,10 @@ async function admit<T>(
 				throw piClosed(host.reason);
 			case "failed":
 				if (waited) throw host.error;
-				await dispatch(runtime, { kind: "open", resume });
+				await dispatch(runtime, { kind: "open" });
 				break;
 			case "idle":
-				await dispatch(runtime, { kind: "open", resume });
+				await dispatch(runtime, { kind: "open" });
 				break;
 			case "opening":
 				waited = true;
@@ -294,22 +301,25 @@ async function admit<T>(
 
 /**
  * Opens the harness on wake without resuming interrupted work, so the app's
- * `onWake` runs first. The caller calls `resumeOnWake` after it. The wake
- * context becomes the context of all background work.
+ * `onWake` runs first. The caller calls `resumeOnWake` after it, also when
+ * this throws. The wake context becomes the context of all background work.
  */
-export async function openOnWake(c: PiContext): Promise<OpenHarness> {
+export async function openOnWake(c: PiContext): Promise<void> {
 	const runtime = piRuntime(c);
 	runtime.actor = c;
+	runtime.onWakeRunning = true;
 	exposePi(c);
-	return admit(runtime, { resume: false }, (open) => open);
+	await admit(runtime, () => {});
 }
 
-/** Resumes the work `openOnWake` left, once its wake is armed. */
-export async function resumeOnWake(
-	c: PiContext,
-	open: OpenHarness,
-): Promise<void> {
-	await resumeIfOpen(piRuntime(c), open);
+/**
+ * Resumes the work `openOnWake` left once the app's onWake returned, in the
+ * harness open now. A reopen still in progress resumes itself once it opened.
+ */
+export async function resumeOnWake(c: PiContext): Promise<void> {
+	const runtime = piRuntime(c);
+	runtime.onWakeRunning = false;
+	if (runtime.host.kind === "open") await runtime.host.open.wake.resume();
 }
 
 /**
@@ -326,7 +336,7 @@ export async function withHarness<T>(
 	{ startsWork = false }: { startsWork?: boolean } = {},
 ): Promise<T> {
 	const runtime = piRuntime(c);
-	const { open, release } = await admit(runtime, { resume: true }, (open) => {
+	const { open, release } = await admit(runtime, (open) => {
 		runtime.calls += 1;
 		return { open, release: releaseCall(runtime) };
 	});
@@ -406,7 +416,7 @@ export async function withPiAccess<T>(
 	let open: OpenHarness;
 	let release: () => void;
 	try {
-		({ open, release } = await admit(runtime, { resume: true }, (open) => {
+		({ open, release } = await admit(runtime, (open) => {
 			runtime.calls += 1;
 			return { open, release: releaseCall(runtime) };
 		}));
