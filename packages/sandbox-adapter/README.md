@@ -14,9 +14,11 @@ const provider = rockProvider({
 });
 ```
 
-The provider sends the API key in `X-API-Key`. Use `headers` for additional gateway authentication or namespace headers. Keep credentials on the actor host. The gateway must allow start, status, execute, stop, and delete requests. Set `startupTimeoutMs` to adjust the three-minute startup deadline.
+The provider sends the API key in `X-API-Key`. Use `headers` for additional gateway authentication or namespace headers. Keep credentials on the actor host. The gateway must allow start, status, execute, stop, and delete requests. It must honor the caller-supplied `sandbox_id` on `start_async` so the provider can locate an allocation if the response is lost. Set `startupTimeoutMs` to adjust the three-minute startup deadline.
 
 The provider reconnects to running sandboxes by ID. It leaves them running during actor sleep, subject to the cluster's idle policy. A stopped sandbox returns an error so the actor cannot silently lose its workspace. Destruction stops the sandbox before deletion. File and shell tools use the gateway. The provider does not publish ports or create a public Sandbox Agent URL.
+
+Each command runs in its own process group under a Python supervisor. The temporary directory must support file locking with `flock`. The command timeout includes launch. Once the provider observes the exit status, it drains the remaining stdout and stderr without counting that time against the deadline. Cancellation and cleanup require a reachable gateway.
 
 ## Tests
 

@@ -1,7 +1,8 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { afterEach, expect, it, vi } from "vitest";
 import { rockProvider } from "../src/rock.js";
@@ -30,6 +31,20 @@ function mock() {
 	vi.stubGlobal("fetch", fetch);
 	return fetch;
 }
+const start: typeof globalThis.fetch = async (_, init) =>
+	success({ sandbox_id: JSON.parse(String(init?.body)).sandbox_id });
+function statusForRequest(info: object): typeof globalThis.fetch {
+	return async (url) =>
+		success({
+			...info,
+			sandbox_id: new URL(String(url)).searchParams.get("sandbox_id"),
+		});
+}
+const pending = { state: "pending", is_alive: false };
+const missingForRequest: typeof globalThis.fetch = async (url) =>
+	failure(
+		`Sandbox ${new URL(String(url)).searchParams.get("sandbox_id")} not found`,
+	);
 it.each([
 	{ cwd: "relative" },
 	{ startupTimeoutMs: 0 },
@@ -40,30 +55,30 @@ it.each([
 });
 it("routes requests to the cluster, waits for readiness and stops before deleting", async () => {
 	const fetch = mock()
-		.mockResolvedValueOnce(success({ sandbox_id: "box" }))
-		.mockResolvedValueOnce(
-			success({ ...running, is_alive: false, state: "pending" }),
-		)
-		.mockResolvedValueOnce(success(running))
+		.mockImplementationOnce(start)
+		.mockImplementationOnce(statusForRequest(pending))
+		.mockImplementationOnce(statusForRequest(running))
 		.mockResolvedValueOnce(success({ exit_code: 0, stdout: "" }))
-		.mockResolvedValueOnce(success(running))
+		.mockImplementationOnce(statusForRequest(running))
 		.mockResolvedValueOnce(success("stopped"))
 		.mockResolvedValueOnce(success("deleted"));
 	const provider = rockProvider(options);
 	const id = await provider.create(ctx);
-	expect(id).toBe("box");
+	expect(id).toMatch(/^[a-f0-9]{32}$/);
 	expect(fetch.mock.calls[0][0]).toBe(
 		"https://gateway.test/tenant/apis/envs/sandbox/v1/start_async",
 	);
 	expect(fetch.mock.calls[0][1]?.headers).toMatchObject({
 		"X-API-Key": "test-key",
 		"X-Cluster": "cpu",
+		"ROUTE-KEY": id,
 	});
 	expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toMatchObject({
 		image: "python:3",
+		sandbox_id: id,
 	});
 	expect(fetch.mock.calls[1][0]).toContain(
-		"get_status?sandbox_id=box&include_all_states=true",
+		`get_status?sandbox_id=${id}&include_all_states=true`,
 	);
 	await provider.destroy?.(ctx, id);
 	expect(
@@ -74,8 +89,8 @@ it("routes requests to the cluster, waits for readiness and stops before deletin
 });
 it("cleans up an allocated sandbox if workspace creation fails", async () => {
 	const fetch = mock()
-		.mockResolvedValueOnce(success(running))
-		.mockResolvedValueOnce(success(running))
+		.mockImplementationOnce(start)
+		.mockImplementationOnce(statusForRequest(running))
 		.mockResolvedValueOnce(
 			success({ exit_code: 1, stderr: "permission denied" }),
 		)
@@ -86,10 +101,74 @@ it("cleans up an allocated sandbox if workspace creation fails", async () => {
 	);
 	expect(fetch.mock.calls.at(-1)?.[0]).toMatch(/\/delete$/);
 });
-it("does not attempt to delete an unknown allocation", async () => {
-	const fetch = mock().mockResolvedValueOnce(success({}));
-	await expect(rockProvider(options).create(ctx)).rejects.toThrow("sandbox ID");
+it("never destroys an unexpected ID returned by start_async", async () => {
+	const fetch = mock()
+		.mockResolvedValueOnce(success({ sandbox_id: "foreign" }))
+		.mockImplementation(missingForRequest);
+	await expect(rockProvider(options).create(ctx)).rejects.toThrow(
+		"sandbox ID mismatch",
+	);
+	for (const [url] of fetch.mock.calls.slice(1)) {
+		expect(url).toContain("get_status?");
+		expect(url).not.toContain("foreign");
+	}
+});
+it("never attempts cleanup on a sandbox ID conflict", async () => {
+	const fetch = mock().mockImplementationOnce(async (_, init) =>
+		failure(
+			`Sandbox ${JSON.parse(String(init?.body)).sandbox_id} already exists`,
+		),
+	);
+	await expect(rockProvider(options).create(ctx)).rejects.toThrow(
+		"already exists",
+	);
 	expect(fetch).toHaveBeenCalledTimes(1);
+});
+it("reconciles the requested sandbox ID after a lost allocation response", async () => {
+	const fetch = mock()
+		.mockRejectedValueOnce(new Error("response lost"))
+		.mockImplementationOnce(missingForRequest)
+		.mockImplementationOnce(statusForRequest(running))
+		.mockResolvedValueOnce(success("stopped"))
+		.mockResolvedValueOnce(success("deleted"));
+	await expect(rockProvider(options).create(ctx)).rejects.toThrow(
+		"response lost",
+	);
+	const id = JSON.parse(String(fetch.mock.calls[0][1]?.body)).sandbox_id;
+	expect(id).toMatch(/^[a-f0-9]{32}$/);
+	expect(fetch.mock.calls[1][0]).toContain(`get_status?sandbox_id=${id}&`);
+	expect(fetch.mock.calls[2][0]).toContain(`get_status?sandbox_id=${id}&`);
+	expect(
+		fetch.mock.calls
+			.slice(3)
+			.map(([url, init]) => [
+				new URL(String(url)).pathname.split("/").pop(),
+				JSON.parse(String(init?.body)).sandbox_id,
+			]),
+	).toEqual([
+		["stop", id],
+		["delete", id],
+	]);
+});
+it.each([
+	["image_pull", "failed"],
+	["docker_run", "timeout"],
+])("reports a terminal %s phase while pending and cleans up", async (name, status) => {
+	const fetch = mock()
+		.mockImplementationOnce(start)
+		.mockImplementationOnce(
+			statusForRequest({
+				...pending,
+				status: { [name]: { status, message: "worker failure" } },
+			}),
+		)
+		.mockResolvedValueOnce(success("stopped"))
+		.mockResolvedValueOnce(success("deleted"));
+	await expect(
+		rockProvider({ ...options, startupTimeoutMs: 500 }).create(ctx),
+	).rejects.toThrow(`${name}: worker failure`);
+	expect(fetch.mock.calls[2][0]).toMatch(/\/stop$/);
+	expect(fetch.mock.calls[3][0]).toMatch(/\/delete$/);
 });
 it("treats missing and deleted sandboxes idempotently", async () => {
 	const fetch = mock()
@@ -128,7 +207,13 @@ it("rejects mismatched IDs, stopped sandboxes and gateway failures", async () =>
 
 // Run the exact argv sent to ROCK against an isolated temporary workspace.
 // Only the HTTP boundary is mocked. No cluster account is needed.
-async function local() {
+async function local(
+	afterExecute?: (
+		script: string,
+		signal: AbortSignal,
+		stdout: string,
+	) => Promise<void>,
+) {
 	const cwd = await mkdtemp(join(tmpdir(), "rock-test-"));
 	dirs.push(cwd);
 	const fetch = mock().mockImplementation(async (url, init) => {
@@ -142,15 +227,18 @@ async function local() {
 		});
 		const [program, ...args] = body.command;
 		expect(program).toBe("python3");
+		let response: { stdout: string; stderr: string };
 		try {
-			const { stdout, stderr } = await promisify(execFile)(program, args, {
+			response = await promisify(execFile)(program, args, {
 				cwd,
 				env: { PATH: process.env.PATH, TMPDIR: cwd },
 			});
-			return success({ stdout, stderr, exit_code: 0 });
 		} catch (error) {
 			return success({ exit_code: 1, stderr: String(error) });
 		}
+		if (!init?.signal) throw new Error("expected request deadline");
+		await afterExecute?.(args[1], init.signal, response.stdout);
+		return success({ ...response, exit_code: 0 });
 	});
 	const provider = rockProvider({ ...options, cwd });
 	const box = await provider.connect(ctx, "box");
@@ -196,6 +284,96 @@ it("drains multiple output pages without duplication", async () => {
 	});
 	expect(result.stdout).toBe("x".repeat(150000));
 });
+it.each([
+	["kill -TERM $$", null],
+	["kill -TERM 0", null],
+	["exit 143", 143],
+] as const)("distinguishes signal death from exit codes for %s", async (command, exitCode) => {
+	const { box, cwd } = await local();
+	expect(await box.exec(command, { cwd, timeoutMs: 3000 })).toMatchObject({
+		exitCode,
+		timedOut: false,
+	});
+	expect(await readdir(cwd)).toEqual([]);
+});
+
+it.each([
+	"abort",
+	"timeout",
+])("interrupts an in-flight poll on %s", async (mode) => {
+	const controller = new AbortController();
+	let blocked: AbortSignal | undefined;
+	const { box, cwd } = await local(async (script, signal) => {
+		if (!script.includes("def read(") || blocked) return;
+		blocked = signal;
+		if (mode === "abort") controller.abort();
+		// Model a slow fetch that returns only after the command's side effect,
+		// unless the request signal cancels it first.
+		await delay(1800, undefined, { signal });
+	});
+	const result = box.exec("sleep 1.2; touch leaked", {
+		cwd,
+		signal: controller.signal,
+		timeoutMs: mode === "timeout" ? 650 : 0,
+	});
+	if (mode === "abort") await expect(result).rejects.toThrow("aborted");
+	else
+		await expect(result).resolves.toMatchObject({
+			exitCode: null,
+			timedOut: true,
+		});
+	expect(blocked?.aborted).toBe(true);
+	await delay(1300);
+	expect(await readdir(cwd)).toEqual([]);
+});
+
+it.each([
+	"aborted",
+	"lost launch response",
+])("stops a running command when launch is interrupted (%s)", async (error) => {
+	const controller = new AbortController();
+	const { box, cwd } = await local(async (script) => {
+		if (!script.includes("subprocess.Popen")) return;
+		await vi.waitFor(async () =>
+			expect(await readdir(cwd)).toContain("started"),
+		);
+		if (error === "lost launch response") throw new Error(error);
+		controller.abort();
+		// Cleanup must start even if the transport ignores cancellation.
+		await delay(1200);
+	});
+	await expect(
+		box.exec("touch started; sleep 0.6; touch leaked", {
+			cwd,
+			signal: controller.signal,
+		}),
+	).rejects.toThrow(error);
+	await delay(700);
+	expect(await readdir(cwd)).toEqual(["started"]);
+});
+
+it("drains both channels past the deadline once the process has exited", async () => {
+	let delayed = false,
+		held = false;
+	const { box, cwd } = await local(async (script, signal, stdout) => {
+		if (!script.includes("def read(")) return;
+		if (delayed && !held) {
+			held = true;
+			await delay(1100, undefined, { signal });
+		}
+		const [, , status, more] = JSON.parse(stdout);
+		if (status && more) delayed = true;
+	});
+	const result = await box.exec(
+		`python3 -c 'import sys; print("x"*1048576,end=""); print("e"*131072,file=sys.stderr,end="")'`,
+		{ cwd, timeoutMs: 1000 },
+	);
+	expect(held).toBe(true);
+	expect(result.timedOut).toBe(false);
+	expect(result.exitCode).toBe(0);
+	expect(result.stdout).toBe("x".repeat(1048576));
+	expect(result.stderr).toBe("e".repeat(131072));
+});
 it("aborts before starting a process", async () => {
 	const { box, cwd, fetch } = await local();
 	await expect(
@@ -220,12 +398,26 @@ it("kills the process group on timeout or cancellation", async () => {
 	expect(await box.exists(join(cwd, "leaked"))).toBe(false);
 	expect(await box.readdir(cwd)).toEqual([]);
 });
+it("uses a fresh deadline to recover an allocation when start_async times out", async () => {
+	const fetch = mock()
+		.mockImplementationOnce(async (_, init) => {
+			await delay(1000, undefined, { signal: init?.signal ?? undefined });
+			throw new Error("expected a startup timeout");
+		})
+		.mockImplementationOnce(statusForRequest(pending))
+		.mockResolvedValueOnce(success("stopped"))
+		.mockResolvedValueOnce(success("deleted"));
+	await expect(
+		rockProvider({ ...options, startupTimeoutMs: 40 }).create(ctx),
+	).rejects.toThrow(/aborted/i);
+	expect(fetch.mock.calls[0][1]?.signal?.aborted).toBe(true);
+	expect(fetch.mock.calls[1][1]?.signal?.aborted).toBe(false);
+	expect(fetch.mock.calls.at(-1)?.[0]).toMatch(/\/delete$/);
+});
 it("cleans up after a startup timeout with a fresh request deadline", async () => {
 	const fetch = mock()
-		.mockResolvedValueOnce(success(running))
-		.mockResolvedValueOnce(
-			success({ ...running, state: "pending", is_alive: false }),
-		)
+		.mockImplementationOnce(start)
+		.mockImplementationOnce(statusForRequest(pending))
 		.mockResolvedValueOnce(success("stopped"))
 		.mockResolvedValueOnce(success("deleted"));
 	await expect(
@@ -236,7 +428,7 @@ it("cleans up after a startup timeout with a fresh request deadline", async () =
 });
 it("retains the setup and cleanup errors when the cluster rejects both", async () => {
 	mock()
-		.mockResolvedValueOnce(success(running))
+		.mockImplementationOnce(start)
 		.mockResolvedValueOnce(failure("unavailable"))
 		.mockResolvedValueOnce(failure("stop failed"));
 	await expect(rockProvider(options).create(ctx)).rejects.toMatchObject({

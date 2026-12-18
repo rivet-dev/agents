@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import {
-	type RemoteOutputChunk,
-	runRemoteProcess,
-	type Sandbox,
-	type SandboxProvider,
+import type {
+	Sandbox,
+	SandboxExecOptions,
+	SandboxExecResult,
+	SandboxProvider,
 } from "./index.js";
 
 export interface RockProviderOptions {
@@ -24,6 +24,7 @@ interface Status {
 	sandbox_id: string;
 	state?: string;
 	is_alive: boolean;
+	status?: Record<string, { status: string; message?: string }>;
 }
 interface CommandResult {
 	exit_code: number;
@@ -67,14 +68,27 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 			body: body ? JSON.stringify(body) : undefined,
 			signal: signal ?? AbortSignal.timeout(30000),
 		});
-		if (!response.ok)
-			throw new Error(`ROCK ${route} failed (HTTP ${response.status})`);
+		if (!response.ok) {
+			const message = `ROCK ${route} failed (HTTP ${response.status})`;
+			if (
+				route === "start_async" &&
+				response.status < 500 &&
+				response.status !== 408
+			)
+				throw new StartRejected(message);
+			throw new Error(message);
+		}
 		const data = (await response.json()) as {
 			status: string;
 			error?: string;
 			result: T;
 		};
 		if (data.status !== "Success") {
+			if (
+				route === "start_async" &&
+				data.error === `Sandbox ${id} already exists`
+			)
+				throw new StartRejected(data.error);
 			if (data.status === "Failed" && data.error === `Sandbox ${id} not found`)
 				throw new MissingSandbox();
 			throw new Error(
@@ -104,8 +118,21 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 			if (!(error instanceof MissingSandbox)) throw error;
 		}
 	}
+	async function cleanupStart(id: string, state?: string) {
+		if (!state) {
+			// The request may have reached ROCK before the first metadata write.
+			// If the ID isn't visible yet, let destroy check once more after a delay.
+			try {
+				state = (await status(id)).state;
+			} catch (error) {
+				if (!(error instanceof MissingSandbox)) throw error;
+				await delay(500);
+			}
+		}
+		await destroy(id, state);
+	}
 	function sandbox(id: string, signal?: AbortSignal): Sandbox {
-		return rockSandbox(cwd, async (script, args) => {
+		return rockSandbox(cwd, async (script, args, commandSignal) => {
 			const result = await request<CommandResult>(
 				"execute",
 				id,
@@ -116,7 +143,9 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 					check: false,
 					timeout: 25,
 				},
-				signal,
+				commandSignal
+					? AbortSignal.any([commandSignal, AbortSignal.timeout(30000)])
+					: signal,
 			);
 			if (result?.exit_code !== 0 || typeof result.stdout !== "string")
 				throw new Error(
@@ -130,19 +159,34 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 		cwd,
 		async create() {
 			const signal = AbortSignal.timeout(timeout);
-			const start = await request<{ sandbox_id: string }>(
-				"start_async",
-				randomUUID(),
-				{ image: options.image, startup_timeout: timeout / 1000 },
-				signal,
-			);
-			const id = start?.sandbox_id;
-			if (typeof id !== "string" || !id)
-				throw new Error("ROCK did not return a sandbox ID");
+			// ROCK accepts caller-supplied IDs. Keep the ID even if the gateway
+			// drops the response after accepting the allocation.
+			const id = randomUUID().replaceAll("-", "");
+			let state: string | undefined;
 			try {
+				const start = await request<{ sandbox_id: string }>(
+					"start_async",
+					id,
+					{
+						sandbox_id: id,
+						image: options.image,
+						startup_timeout: timeout / 1000,
+					},
+					signal,
+				);
+				if (start?.sandbox_id !== id)
+					throw new Error("ROCK sandbox ID mismatch");
+				state = "pending";
 				for (;;) {
 					const info = await status(id, signal);
+					state = info.state ?? state;
 					if (info.is_alive && (!info.state || info.state === "running")) break;
+					for (const [name, phase] of Object.entries(info.status ?? {})) {
+						if (phase.status === "failed" || phase.status === "timeout")
+							throw new Error(
+								`ROCK startup failed at ${name}: ${phase.message ?? phase.status}`,
+							);
+					}
 					if (info.state && !["pending", "running"].includes(info.state))
 						throw new Error(`ROCK startup failed: ${info.state}`);
 					await delay(1000, undefined, { signal });
@@ -150,8 +194,9 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 				await sandbox(id, signal).mkdir(cwd);
 				return id;
 			} catch (error) {
+				if (error instanceof StartRejected) throw error;
 				try {
-					await destroy(id, "running");
+					await cleanupStart(id, state);
 				} catch (cleanup) {
 					throw new AggregateError(
 						[error, cleanup],
@@ -177,49 +222,183 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 }
 
 class MissingSandbox extends Error {}
+class StartRejected extends Error {}
 
-// ROCK's execute endpoint is synchronous. Keep the child and its output in a
-// private directory so a second request can cancel the whole process group.
-const startProcess = `
-import json, os, subprocess, sys, tempfile
-path = tempfile.mkdtemp(prefix="rivet-")
-try:
-    with open(path+"/out","wb") as out, open(path+"/err","wb") as err:
-        child = subprocess.Popen(["/bin/sh","-c",sys.argv[1], "rock",path,sys.argv[2]],
-            cwd=sys.argv[3], env={**os.environ, **json.loads(sys.argv[4])},
-            stdout=out, stderr=err, stdin=subprocess.DEVNULL, start_new_session=True)
-except Exception:
-    import shutil
-    shutil.rmtree(path)
-    raise
-print(json.dumps([path, child.pid]))
-`;
-const wrapper =
-	'/bin/sh -c "$2"; code=$?; printf "%s" "$code" > "$1/status.tmp" && /bin/mv "$1/status.tmp" "$1/status"';
-const pollProcess = `
-import base64,json,sys
+// Reserve the directory before dispatching the command. A lost launch response
+// can then be cleaned up by ID, and a late launch cannot recreate the directory.
+const processRoot = `
+import json, sys, tempfile
 from pathlib import Path
-root=Path(sys.argv[1])
-status=root/"status"
-code=int(status.read_text()) if status.exists() else None
+root = Path(tempfile.gettempdir()) / ("rivet-" + sys.argv[1])
+`;
+const prepareProcess = `${processRoot}
+root.mkdir(mode=0o700)
+for name in ("lock", "out", "err"):
+    (root/name).touch()
+`;
+
+// Only the supervisor owns the child PID. It stays outside the command's
+// process group so even a group signal leaves someone to reap the shell.
+// Cleanup waits on the lock until the supervisor has stopped the child.
+const superviseProcess = `${processRoot}
+import fcntl, os, signal, subprocess, time
+with (root/"lock").open() as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if not root.exists() or (root/"cancel").exists():
+        sys.exit()
+    try:
+        timeout = float(sys.argv[5]) / 1000
+        deadline = time.monotonic() + timeout
+        with (root/"out").open("wb") as out, (root/"err").open("wb") as err:
+            child = subprocess.Popen(["/bin/sh", "-c", sys.argv[2]], cwd=sys.argv[3],
+                env={**os.environ, **json.loads(sys.argv[4])}, start_new_session=True,
+                stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+        timed_out = False
+        while child.poll() is None:
+            remaining = deadline - time.monotonic()
+            timed_out = timeout > 0 and remaining <= 0
+            if timed_out or (root/"cancel").exists():
+                try: os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                child.wait()
+                break
+            time.sleep(min(0.02, remaining) if timeout > 0 else 0.02)
+        result = {"code": child.returncode, "timedOut": timed_out}
+    except Exception as error:
+        result = {"error": str(error)}
+    (root/"status.tmp").write_text(json.dumps(result))
+    (root/"status.tmp").replace(root/"status")
+`;
+const startProcess = `
+import subprocess, sys
+subprocess.Popen([sys.executable, "-c", *sys.argv[1:]], start_new_session=True,
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+`;
+const pollProcess = `${processRoot}
+import base64
+status = root/"status"
+result = json.loads(status.read_text()) if status.exists() else None
 def read(name, offset):
     with (root/name).open("rb") as f:
         f.seek(int(offset))
         return f.read(65536)
-out,err=read("out",sys.argv[2]),read("err",sys.argv[3])
-if max(len(out), len(err)) == 65536:
-    code = None  # Drain remaining output before reporting completion.
-print(json.dumps([base64.b64encode(out).decode(), base64.b64encode(err).decode(), code]))
+out, err = read("out", sys.argv[2]), read("err", sys.argv[3])
+print(json.dumps([base64.b64encode(out).decode(), base64.b64encode(err).decode(),
+    result, max(len(out), len(err)) == 65536]))
 `;
-const cleanupProcess = `
-import os,signal,shutil,sys
-if sys.argv[3]=="kill":
-    try: os.killpg(int(sys.argv[2]),signal.SIGKILL)
-    except ProcessLookupError: pass
-shutil.rmtree(sys.argv[1],ignore_errors=True)
+const cleanupProcess = `${processRoot}
+import fcntl, shutil
+if root.exists():
+    (root/"cancel").touch()
+    with (root/"lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        shutil.rmtree(root)
 `;
 
-type Run = (script: string, args: string[]) => Promise<string>;
+type Run = (
+	script: string,
+	args: string[],
+	signal?: AbortSignal,
+) => Promise<string>;
+type ProcessStatus = { code: number; timedOut: boolean } | { error: string };
+type OutputPage = [
+	stdout: string,
+	stderr: string,
+	status: ProcessStatus | null,
+	more: boolean,
+];
+
+async function exec(
+	run: Run,
+	command: string,
+	options: SandboxExecOptions,
+): Promise<SandboxExecResult> {
+	if (options.signal?.aborted) throw new Error("aborted");
+	const id = randomUUID();
+	const stdout: Buffer[] = [],
+		stderr: Buffer[] = [];
+	let out = 0,
+		err = 0;
+	const result = (exitCode: number | null, timedOut: boolean) => ({
+		exitCode,
+		timedOut,
+		stdout: Buffer.concat(stdout).toString(),
+		stderr: Buffer.concat(stderr).toString(),
+	});
+	const timeout = new AbortController();
+	const limit = options.timeoutMs ?? 0;
+	const deadline = Date.now() + limit;
+	const timer =
+		limit > 0 ? setTimeout(() => timeout.abort(), limit) : undefined;
+	const signal = options.signal
+		? AbortSignal.any([options.signal, timeout.signal])
+		: timeout.signal;
+	async function execute() {
+		await run(prepareProcess, [id], signal);
+		signal.throwIfAborted();
+		await run(
+			startProcess,
+			[
+				superviseProcess,
+				id,
+				command,
+				options.cwd,
+				JSON.stringify(options.env ?? {}),
+				String(limit > 0 ? Math.max(1, deadline - Date.now()) : 0),
+			],
+			signal,
+		);
+		for (;;) {
+			signal.throwIfAborted();
+			const [data, errors, status, more]: OutputPage = JSON.parse(
+				await run(pollProcess, [id, String(out), String(err)], signal),
+			);
+			signal.throwIfAborted();
+			// A completed process can have many pages of output left. Drain
+			// them without polling delays or charging them to the process.
+			if (status) clearTimeout(timer);
+			if (status && "error" in status)
+				throw new Error(`ROCK command failed: ${status.error}`);
+			for (const [stream, encoded] of [
+				[stdout, data],
+				[stderr, errors],
+			] as const) {
+				if (!encoded) continue;
+				const chunk = Buffer.from(encoded, "base64");
+				stream.push(chunk);
+				if (stream === stdout) out += chunk.length;
+				else err += chunk.length;
+				options.onData?.(chunk);
+				signal.throwIfAborted();
+			}
+			if (more) continue;
+			if (status)
+				return result(
+					status.code < 0 || status.timedOut ? null : status.code,
+					status.timedOut,
+				);
+			await delay(100, undefined, { signal });
+		}
+	}
+	// Start cleanup immediately even if a gateway client is slow to reject
+	// a canceled request. The signal checks above prevent any later dispatch.
+	const interrupted = new Promise<never>((_, reject) => {
+		signal.onabort = () => reject(signal.reason);
+	});
+	try {
+		return await Promise.race([execute(), interrupted]);
+	} catch (error) {
+		if (options.signal?.aborted) throw new Error("aborted");
+		if (timeout.signal.aborted) return result(null, true);
+		throw error;
+	} finally {
+		signal.onabort = null;
+		clearTimeout(timer);
+		// Never reuse an aborted signal for the cleanup request.
+		await run(cleanupProcess, [id]);
+	}
+}
+
 function rockSandbox(cwd: string, run: Run): Sandbox {
 	const file = (script: string, path: string, ...args: string[]) =>
 		run(
@@ -265,62 +444,6 @@ function rockSandbox(cwd: string, run: Run): Sandbox {
 		async readdir(path) {
 			return JSON.parse(await file("print(json.dumps(os.listdir(p)))", path));
 		},
-		async exec(command, options) {
-			if (options.signal?.aborted) throw new Error("aborted");
-			const [path, pid] = JSON.parse(
-				await run(startProcess, [
-					wrapper,
-					command,
-					options.cwd,
-					JSON.stringify(options.env ?? {}),
-				]),
-			);
-			let out = 0,
-				err = 0,
-				sequence = 0,
-				finished = false,
-				cleaned = false;
-			try {
-				return await runRemoteProcess(
-					{
-						async poll() {
-							const [stdout, stderr, code] = JSON.parse(
-								await run(pollProcess, [path, String(out), String(err)]),
-							);
-							const chunks: RemoteOutputChunk[] = [];
-							for (const [stream, encoded] of [
-								["stdout", stdout],
-								["stderr", stderr],
-							] as const) {
-								if (!encoded) continue;
-								const data = Buffer.from(encoded, "base64");
-								if (stream === "stdout") out += data.length;
-								else err += data.length;
-								chunks.push({ stream, sequence: sequence++, data });
-							}
-							finished = code !== null;
-							return {
-								chunks,
-								exit: finished
-									? { exitCode: code, timedOut: false }
-									: undefined,
-							};
-						},
-						async kill() {
-							await run(cleanupProcess, [path, String(pid), "kill"]);
-							cleaned = true;
-						},
-					},
-					options,
-				);
-			} finally {
-				if (!cleaned)
-					await run(cleanupProcess, [
-						path,
-						String(pid),
-						finished ? "clean" : "kill",
-					]);
-			}
-		},
+		exec: (command, options) => exec(run, command, options),
 	};
 }
