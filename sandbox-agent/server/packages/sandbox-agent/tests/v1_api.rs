@@ -48,7 +48,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$prefix" ] || exit 1
 mkdir -p "$prefix/node_modules/.bin"
-for bin in claude-code-acp codex-acp amp-acp pi-acp cursor-agent-acp; do
+for bin in claude-code-acp codex-acp amp-acp pi-acp cursor-agent-acp qodercli; do
   echo '#!/usr/bin/env sh' > "$prefix/node_modules/.bin/$bin"
   # Stays alive, because a write to an exited agent's stdin fails with a 502.
   echo 'exec cat > /dev/null' >> "$prefix/node_modules/.bin/$bin"

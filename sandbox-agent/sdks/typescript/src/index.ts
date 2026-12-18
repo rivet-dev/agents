@@ -153,3 +153,5 @@ export type {
   SpritesCreateOverrides,
   SpritesClientOverrides,
 } from "./providers/sprites.ts";
+
+export { createQoderSession, type QoderEvent, type QoderPermission, type QoderSession, type QoderSessionOptions } from "./qoder.ts";

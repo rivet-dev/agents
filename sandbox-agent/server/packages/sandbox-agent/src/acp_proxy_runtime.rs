@@ -146,7 +146,7 @@ impl AcpProxyRuntime {
                     total_ms = total_ms,
                     "acp_proxy: POST → response"
                 );
-                let value = annotate_agent_error(instance.agent, value);
+                let value = annotate_agent_error(&self.inner.agent_manager, instance.agent, value);
                 let value = annotate_agent_stderr(value, &instance.runtime).await;
                 Ok(ProxyPostOutcome::Response(value))
             }
@@ -602,7 +602,20 @@ async fn annotate_agent_stderr(mut value: Value, runtime: &AdapterRuntime) -> Va
     value
 }
 
-fn annotate_agent_error(agent: AgentId, mut value: Value) -> Value {
+fn annotate_agent_error(manager: &AgentManager, agent: AgentId, mut value: Value) -> Value {
+    if agent == AgentId::Qoder {
+        if let Some(Value::String(message)) = value.pointer_mut("/error/message") {
+            if message
+                .to_ascii_lowercase()
+                .contains("authentication required")
+            {
+                message.push_str(&format!(
+                    " Run `{}` or set QODER_PERSONAL_ACCESS_TOKEN in the sandbox.",
+                    manager.qoder_login_command()
+                ));
+            }
+        }
+    }
     if agent != AgentId::Pi {
         return value;
     }
@@ -650,3 +663,7 @@ fn now_ms() -> i64 {
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(all(test, unix))]
+#[path = "qoder_test.rs"]
+mod qoder_test;

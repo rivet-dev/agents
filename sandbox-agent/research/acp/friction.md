@@ -287,3 +287,26 @@ Update this file continuously during the migration.
 - Owner: Unassigned.
 - Status: resolved
 - Links: `server/packages/sandbox-agent/src/router.rs`, `server/packages/sandbox-agent/src/desktop_runtime.rs`, `sdks/typescript/src/client.ts`, `frontend/packages/inspector/src/components/debug/DesktopTab.tsx`
+
+### Qoder CLI
+
+Use `qodercli --acp` for both PATH discovery and the managed npm launcher.
+The desktop editor can own the shorter `qoder` command on macOS. Qoder CLI
+1.0.18 responds to initialize on stdio and advertises its own login method.
+Keep model selection dynamic and leave bypass permissions disabled.
+
+The OpenCode compatibility API needs a model before session creation. Offer
+`qoder/default` there and let the CLI choose the actual model. A managed
+installation uses its private npm binary for interactive login because the
+launcher always adds `--acp`. Qoder CLI 1.2.1 creates `.auth/machine_id` before
+sign-in. Only a configured PAT or a nonempty `.auth/user` indicates credentials.
+
+Qoder's permission requests use opaque option IDs. Return the matching ID in
+`result.outcome.optionId` and cancel when an OpenCode decision maps to more
+than one option. For example, two `allow_always` options can grant different
+scopes. Preserve the tool call and choices in the OpenCode request metadata.
+
+The separate native TypeScript helper uses SDK daemon protocol v2. Qoder CLI
+1.2.1 only supports interactive tool approvals with streaming JSON input in
+SDK mode. Pass the stream flags to `daemon.open_session`. Set `QODER_CLI_TEST_BIN`
+to the absolute CLI path to exercise the handshake without an account.

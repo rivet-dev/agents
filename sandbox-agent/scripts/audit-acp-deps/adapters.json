@@ -27,6 +27,11 @@
       "agentId": "cursor",
       "npmPackage": "@blowmage/cursor-agent-acp",
       "pinnedVersion": "0.1.0"
+    },
+    {
+      "agentId": "qoder",
+      "npmPackage": "@qoder-ai/qodercli",
+      "pinnedVersion": "1.2.1"
     }
   ]
 }
