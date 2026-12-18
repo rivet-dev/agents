@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { defineDoc } from "@earendil-works/pi-durable";
 import { setup } from "rivetkit";
 import { setupTest } from "rivetkit/test";
 import { expect, test, vi } from "vitest";
@@ -52,7 +53,64 @@ const waiting = pi({
 	},
 });
 
-const registry = setup({ use: { agent, waiting } });
+const SocketTodos = defineDoc<{ items: string[] }>({
+	kind: "app.socketTodos",
+	version: 1,
+	scope: "conversation",
+	history: "latest",
+	fork: "current",
+	initial: () => ({ items: [] }),
+	checkpointWhen: () => false,
+});
+
+/** Resolves once a socket message's work has started. */
+let socketWorkStarted = Promise.withResolvers<void>();
+/** Holds a socket message's work until the actor is going to sleep. */
+let finishSocketWork = Promise.withResolvers<void>();
+
+/**
+ * Each message on its raw WebSocket adds a todo through `c.pi`, as an action
+ * would. Path `/listener` handles it with `addEventListener`, `/onmessage`
+ * with `onmessage`. A listener the app removed must not add one.
+ */
+const socketTodos = pi({
+	documents: [SocketTodos],
+	onSleep: () => {
+		// Long enough for a sleep that does not wait for the message to close Pi Durable first.
+		setTimeout(() => finishSocketWork.resolve(), 1_000);
+	},
+	onWebSocket: (c, websocket) => {
+		const addTodo = async (item: string) => {
+			const root = await c.pi.root(BACKGROUND_CONTEXT);
+			await root.commit(async (tx) => {
+				(await tx.doc(SocketTodos, root.id)).items.push(item);
+			}, BACKGROUND_CONTEXT);
+		};
+		const onMessage = async (event: { data: unknown }) => {
+			socketWorkStarted.resolve();
+			await finishSocketWork.promise;
+			await addTodo(String(event.data));
+		};
+		const removed = () => addTodo("removed listener ran");
+		websocket.addEventListener("message", removed);
+		websocket.removeEventListener("message", removed);
+		if (new URL(c.request?.url ?? "http://actor/").pathname === "/onmessage") {
+			websocket.onmessage = onMessage;
+			if (websocket.onmessage !== onMessage) {
+				websocket.close(1011, "onmessage reads back another function");
+			}
+		} else {
+			websocket.addEventListener("message", onMessage);
+		}
+	},
+	actions: {
+		nap: (c) => {
+			c.sleep();
+		},
+	},
+});
+
+const registry = setup({ use: { agent, waiting, socketTodos } });
 
 test("run, onBeforeActionResponse, onRequest, and onWebSocket get c.pi", async (c) => {
 	const { client } = await setupTest(c, registry);
@@ -78,6 +136,38 @@ test("run, onBeforeActionResponse, onRequest, and onWebSocket get c.pi", async (
 		expect(seen.get(key.join("/"))).toEqual({ run: String(rootId) }),
 	);
 });
+
+test.for(["/listener", "/onmessage"])(
+	"a sleep waits for the work a raw WebSocket message started on %s, so its commit lands",
+	{ timeout: 60_000 },
+	async (path, c) => {
+		socketWorkStarted = Promise.withResolvers();
+		finishSocketWork = Promise.withResolvers();
+		const { client } = await setupTest(c, registry);
+		const handle = client.socketTodos.getOrCreate([
+			"socket-todos",
+			randomUUID(),
+		]);
+		const root = await handle.harness.root();
+
+		const websocket = await handle.webSocket(path);
+		await new Promise((resolve) =>
+			websocket.addEventListener("open", resolve, { once: true }),
+		);
+		websocket.send("buy milk");
+		await socketWorkStarted.promise;
+		await handle.nap();
+
+		// A read wakes the actor again once the sleep finished.
+		await vi.waitFor(
+			async () =>
+				expect(
+					await handle.harness.snapshot("app.socketTodos", root.id),
+				).toEqual({ items: ["buy milk"] }),
+			{ timeout: 20_000, interval: 250 },
+		);
+	},
+);
 
 test("a run that waits on Pi does not hold a sleep until the drain deadline", async (c) => {
 	const { client } = await setupTest(c, registry);
