@@ -1,4 +1,4 @@
-import type { ProcessLogSubscription, SandboxAgent } from "./client.ts";
+import { type ProcessLogSubscription, type SandboxAgent, SandboxAgentError } from "./client.ts";
 import type { ProcessLogEntry } from "./types.ts";
 
 export type QoderEvent = { type: string; [key: string]: unknown };
@@ -57,6 +57,7 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
   let sessionId = options.resume;
   let subscription: ProcessLogSubscription | undefined;
   let closing: Promise<void> | undefined;
+  let writeTail = Promise.resolve();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let monitor: ReturnType<typeof setTimeout> | undefined;
   let terminalError: Error | undefined;
@@ -69,27 +70,49 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
   let diagnostics = "";
   let sequence = 0;
 
+  async function cleanup() {
+    // A transient failure during initialization can leave no session for the caller to close.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        if ((await client.getProcess(id)).status === "running") await client.killProcess(id, { waitMs: 2000 });
+        await client.deleteProcess(id);
+        return;
+      } catch (error) {
+        if (error instanceof SandboxAgentError && error.status === 404) return;
+        if (attempt >= 1) throw error;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+    }
+  }
   function close(reason = new Error("Qoder session closed")): Promise<void> {
     if (closing) return closing;
-    terminalError = reason;
-    clearTimeout(timer);
-    clearTimeout(monitor);
-    permissions.clear();
-    pending?.reject(reason);
-    pending = undefined;
-    subscription?.close();
-    closing = (async () => {
-      if ((await client.getProcess(id)).status === "running") await client.killProcess(id, { waitMs: 2000 });
-      await client.deleteProcess(id);
-    })();
+    if (!terminalError) {
+      terminalError = reason;
+      clearTimeout(timer);
+      clearTimeout(monitor);
+      permissions.clear();
+      pending?.reject(reason);
+      pending = undefined;
+      subscription?.close();
+    }
+    closing = cleanup().catch((error) => {
+      closing = undefined;
+      throw error;
+    });
     return closing;
   }
   function fail(error: unknown) {
     void close(error instanceof Error ? error : new Error(String(error))).catch(() => {});
   }
-  async function write(value: unknown) {
-    if (terminalError) throw terminalError;
-    await client.sendProcessInput(id, { encoding: "utf8", data: `${JSON.stringify(value)}\n` });
+  // Concurrent HTTP requests can reach stdin out of order. Recheck revocable
+  // controls when they reach the front of the queue, after earlier writes.
+  function write(value: unknown, valid?: () => boolean) {
+    writeTail = writeTail.then(async () => {
+      if (terminalError) throw terminalError;
+      if (valid && !valid()) return;
+      await client.sendProcessInput(id, { encoding: "utf8", data: `${JSON.stringify(value)}\n` });
+    });
+    return writeTail;
   }
   function finish(event: QoderEvent, error?: Error) {
     const current = pending;
@@ -127,10 +150,9 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
     } catch {
       // A failed host callback must never grant access.
     }
-    if (permissions.get(key) !== token) return;
-    permissions.delete(key);
     const response = allowed ? { behavior: "allow", toolUseID, updatedInput: input } : { behavior: "deny", toolUseID, message: "Denied by host" };
-    await write({ type: "control_response", response: { subtype: "success", request_id: key, response } });
+    await write({ type: "control_response", response: { subtype: "success", request_id: key, response } }, () => permissions.get(key) === token);
+    if (permissions.get(key) === token) permissions.delete(key);
   }
   function receive(event: QoderEvent) {
     if (!event || typeof event.type !== "string") throw new Error("Malformed Qoder event");
@@ -140,19 +162,23 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
     } else if (event.type === "control_cancel_request" || event.type === "control_cancel") {
       permissions.delete(String(event.request_id));
     } else if (event.type === "control_response") {
-      const response = event.response as { request_id: string; subtype: string; error?: string };
+      const response = event.response as { request_id: string; subtype: string; error?: string; response?: { cancelled?: string[] } };
       if (response.request_id === "init" && pending?.init) {
         if (response.subtype !== "success") throw new Error(response.error || "Qoder initialization failed");
         finish(event);
-      } else if (interrupt && response.request_id === interrupt && response.subtype === "error") {
-        throw new Error(response.error || "Qoder interrupt failed");
+      } else if (interrupt && response.request_id === interrupt) {
+        if (response.subtype === "error") throw new Error(response.error || "Qoder interrupt failed");
+        // A queued prompt cancelled before execution never produces a result.
+        if (response.response?.cancelled?.length) finish(event, new Error("Qoder prompt cancelled"));
       }
     } else {
       options.onEvent?.(event);
       if (event.type === "result" && pending) {
-        if (pending.init || event.is_error || String(event.subtype).startsWith("error"))
-          finish(event, new Error(String(event.result || event.subtype || "Qoder failed")));
-        else finish(event);
+        if (pending.init || event.is_error || String(event.subtype).startsWith("error")) {
+          const errors = Array.isArray(event.errors) ? event.errors.filter((entry) => typeof entry === "string").join("\n") : "";
+          const message = event.error_message || errors || event.result || event.subtype || "Qoder failed";
+          finish(event, new Error(String(message), { cause: event }));
+        } else finish(event);
       }
     }
   }
@@ -214,11 +240,16 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
       return request({ type: "user", message: { role: "user", content: [{ type: "text", text: prompt }] }, parent_tool_use_id: null });
     },
     async cancel() {
-      if (!pending || interrupt) return;
+      if (!pending) return;
+      if (interrupt) return writeTail;
       permissions.clear();
+      const turn = pending;
       interrupt = `interrupt-${++counter}`;
       try {
-        await write({ type: "control_request", request_id: interrupt, request: { type: "interrupt", subtype: "interrupt" } });
+        await write(
+          { type: "control_request", request_id: interrupt, request: { type: "interrupt", subtype: "interrupt", cancel_queued: true } },
+          () => pending === turn,
+        );
       } catch (error) {
         fail(error);
         throw error;

@@ -57,16 +57,25 @@ function e2bSandbox(sandbox: E2BSandbox, cwd: string): Sandbox {
 	return {
 		cwd,
 		exec: async (command, options) => {
+			if (options.signal?.aborted) throw new Error("aborted");
 			const handle = await sandbox.commands.run(command, {
 				background: true,
 				cwd: options.cwd,
 				envs: options.env,
 				// The SDK applies a 60 second deadline when this is undefined. 0 disables it.
 				timeoutMs: options.timeoutMs ?? 0,
-				onStdout: (data) => options.onData?.(Buffer.from(data), "stdout"),
-				onStderr: (data) => options.onData?.(Buffer.from(data), "stderr"),
+				onStdout: (data) => {
+					options.onStdout?.(Buffer.from(data));
+					options.onData?.(Buffer.from(data));
+				},
+				onStderr: (data) => options.onData?.(Buffer.from(data)),
 			});
-			const kill = () => void handle.kill();
+			// An abort during commands.run happened before we could register a listener.
+			if (options.signal?.aborted) {
+				await handle.kill();
+				throw new Error("aborted");
+			}
+			const kill = () => void handle.kill().catch(() => {});
 			options.signal?.addEventListener("abort", kill, { once: true });
 			const result = await handle
 				.wait()

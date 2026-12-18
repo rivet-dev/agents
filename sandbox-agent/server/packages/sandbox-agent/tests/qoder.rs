@@ -59,6 +59,9 @@ for method, result in [("initialize", {"protocolVersion": 1}), ("session/new", {
     let info = request(&app, "/v1/agents/qoder?config=true", None).await;
     assert_eq!(info["path"], cli.to_str().unwrap());
     assert_eq!(info["version"], "1.2.1");
+    assert_eq!(info["capabilities"]["mcpTools"], true);
+    let cursor = request(&app, "/v1/agents/cursor", None).await;
+    assert_eq!(cursor["capabilities"]["mcpTools"], false);
 
     fs::create_dir_all(config.join(".auth")).unwrap();
     fs::write(config.join(".auth/machine_id"), "device").unwrap();
@@ -70,6 +73,7 @@ for method, result in [("initialize", {"protocolVersion": 1}), ("session/new", {
         .find(|a| a["id"] == "qoder")
         .unwrap();
     assert_eq!(qoder["installed"], true);
+    assert_eq!(qoder["capabilities"]["mcpTools"], true);
     assert_eq!(qoder["credentialsAvailable"], false);
     let providers = request(&app, "/opencode/provider", None).await;
     assert_eq!(providers["default"]["qoder"], "default");

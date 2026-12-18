@@ -69,11 +69,11 @@ test("stream split UTF-8 and tool events, flush the last result and resume the s
 					JSON.stringify(tool),
 					JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "你好" }),
 				].join("\r\n");
-				for (const byte of Buffer.from(stream)) options.onData?.(Uint8Array.of(byte));
+				for (const byte of Buffer.from(stream)) options.onStdout?.(Uint8Array.of(byte));
 				assert.deepEqual(events[1], tool);
 			} else {
 				assert.equal(script, command("next", "abc"));
-				options.onData?.(Buffer.from('{"type":"result","session_id":"abc","result":"done"}\n'));
+				options.onStdout?.(Buffer.from('{"type":"result","session_id":"abc","result":"done"}\n'));
 			}
 			return ok;
 		},
@@ -108,12 +108,52 @@ test("E2B stderr cannot corrupt a split stdout event or supply a result", async 
 	assert.deepEqual(events, [result]);
 });
 
+test("existing E2B onData callbacks receive only bytes for both streams", async (t) => {
+	t.mock.method(E2BSandbox, "connect", async () => ({
+		commands: {
+			async run(_command: string, callbacks: { onStdout(data: string): void; onStderr(data: string): void }) {
+				callbacks.onStdout("out");
+				callbacks.onStderr("err");
+				return { wait: async () => ok };
+			},
+		},
+	}));
+	const sandbox = await e2bProvider().connect({ actorId: "test", client: () => undefined }, "sandbox");
+	assert.ok(sandbox);
+	const chunks: Uint8Array[] = [];
+	await sandbox.exec("test", { cwd: sandbox.cwd, onData: chunks.push.bind(chunks) });
+	assert.equal(Buffer.concat(chunks).toString(), "outerr");
+});
+
+for (const stage of ["before", "during"]) {
+	test(`abort ${stage} E2B startup never leaves a running Qoder process`, async (t) => {
+		const abort = new AbortController();
+		let starts = 0;
+		let kills = 0;
+		t.mock.method(E2BSandbox, "connect", async () => ({
+			commands: {
+				async run() {
+					starts++;
+					abort.abort();
+					return { wait: async () => ok, kill: async () => { kills++; return true; } };
+				},
+			},
+		}));
+		const sandbox = await e2bProvider().connect({ actorId: "test", client: () => undefined }, "sandbox");
+		assert.ok(sandbox);
+		if (stage === "before") abort.abort();
+		await assert.rejects(runQoder(sandbox, "prompt", null, env, abort.signal, () => {}), /aborted/i);
+		assert.equal(starts, stage === "before" ? 0 : 1);
+		assert.equal(kills, starts);
+	});
+}
+
 test("reject failed and incomplete turns even when the process exits cleanly", async () => {
 	function turn(event: Partial<CliEvent>, result: Partial<SandboxExecResult> = {}) {
 		return runQoder({
 			cwd: "/work",
 			async exec(_, options) {
-				options.onData?.(Buffer.from(JSON.stringify({ type: "result", session_id: "s", result: "text", ...event })));
+				options.onStdout?.(Buffer.from(JSON.stringify({ type: "result", session_id: "s", result: "text", ...event })));
 				return { ...ok, ...result };
 			},
 		}, "prompt", null, env, signal, () => {});

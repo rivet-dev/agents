@@ -439,7 +439,7 @@ pub(super) fn agent_capabilities_for(agent: AgentId) -> AgentCapabilities {
             status: false,
             command_execution: false,
             file_changes: false,
-            mcp_tools: false,
+            mcp_tools: agent == AgentId::Qoder,
             streaming_deltas: true,
             item_started: true,
             shared_process: false,

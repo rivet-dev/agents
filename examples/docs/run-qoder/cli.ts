@@ -52,6 +52,7 @@ export async function runQoder(
 	signal: AbortSignal,
 	onEvent: (event: CliEvent) => void,
 ) {
+	if (signal.aborted) throw new Error("aborted");
 	const decoder = new TextDecoder();
 	let pending = "";
 	let sessionId = previousId;
@@ -70,8 +71,7 @@ export async function runQoder(
 		env,
 		signal,
 		timeoutMs: PROMPT_TIMEOUT_MS,
-		onData(chunk, stream) {
-			if (stream === "stderr") return;
+		onStdout(chunk) {
 			pending += decoder.decode(chunk, { stream: true });
 			const lines = pending.split("\n");
 			pending = lines.pop() ?? "";

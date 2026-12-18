@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { createQoderSession, type QoderEvent, type QoderSessionOptions, SandboxAgent } from "../src/index.ts";
+import { createQoderSession, type QoderEvent, type QoderSessionOptions, SandboxAgent, SandboxAgentError } from "../src/index.ts";
 import { local } from "../src/providers/local.ts";
 
 const cwd = "/tmp/project with spaces";
@@ -82,6 +82,7 @@ async function fixture() {
   };
   const client = await SandboxAgent.connect({ baseUrl: "http://test.local", fetch: fetcher, skipHealthCheck: true });
   return {
+    client,
     state,
     writes,
     requests,
@@ -91,6 +92,21 @@ async function fixture() {
     launch: () => launch,
     open: (options: Partial<QoderSessionOptions> = {}) => createQoderSession(client, { cwd, ...options }),
   };
+}
+
+function delayNextInput(client: SandboxAgent, phase: "request" | "response") {
+  const send = client.sendProcessInput.bind(client);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  vi.spyOn(client, "sendProcessInput").mockImplementationOnce(async (...args) => {
+    if (phase === "request") await gate;
+    const response = await send(...args);
+    if (phase === "response") await gate;
+    return response;
+  });
+  return release;
 }
 
 describe("Qoder native stream-json", () => {
@@ -122,6 +138,7 @@ describe("Qoder native stream-json", () => {
     const prompt = "--help 'quoted' $(echo wrong)\n第二行";
     const first = session.send(prompt);
     await expect(session.send("race")).rejects.toThrow("active turn");
+    await vi.waitFor(() => expect(f.writes).toHaveLength(2));
     expect(f.writes[1].message?.content).toEqual([{ type: "text", text: prompt }]);
     const msg = {
       type: "assistant",
@@ -180,6 +197,96 @@ describe("Qoder native stream-json", () => {
     await turn;
     await session.close();
   });
+  it("serializes an immediate interrupt behind a delayed prompt", async () => {
+    const f = await fixture();
+    const session = await f.open();
+    const release = delayNextInput(f.client, "request");
+    const turn = session.send("slow network");
+    const cancel = session.cancel();
+    release();
+    await cancel;
+    expect(f.writes[1]).toMatchObject({ type: "user" });
+    expect(f.writes[2]).toMatchObject({ request: { type: "interrupt", cancel_queued: true } });
+    f.emit({ type: "control_response", response: { request_id: "interrupt-1", subtype: "success", response: { cancelled: ["queued-id"] } } });
+    await expect(turn).rejects.toThrow(/cancelled/i);
+    await session.close();
+  });
+  it("discards interrupts for a completed turn before writing a follow-up", async () => {
+    const f = await fixture();
+    const session = await f.open();
+    const release = delayNextInput(f.client, "response");
+    const first = session.send("fast result");
+    await vi.waitFor(() => expect(f.writes).toHaveLength(2));
+    const cancel = session.cancel();
+    f.emit(result);
+    await first;
+    const next = session.send("next");
+    release();
+    await cancel;
+    await vi.waitFor(() => expect(f.writes[2]).toMatchObject({ type: "user" }));
+    expect(f.writes).toHaveLength(3);
+    f.emit(result);
+    await next;
+    await session.close();
+  });
+  it("drops a permission response revoked while a previous stdin write is in flight", async () => {
+    const f = await fixture();
+    const canUseTool = vi.fn(() => true);
+    const session = await f.open({ canUseTool });
+    const release = delayNextInput(f.client, "response");
+    const turn = session.send("read");
+    await vi.waitFor(() => expect(f.writes).toHaveLength(2));
+    f.emit(permission);
+    await vi.waitFor(() => expect(canUseTool).toHaveBeenCalledOnce());
+    f.emit({ type: "control_cancel_request", request_id: permission.request_id }, result);
+    await turn;
+    release();
+    const next = session.send("next");
+    await vi.waitFor(() => expect(f.writes[2]).toMatchObject({ type: "user" }));
+    expect(f.writes).toHaveLength(3);
+    f.emit(result);
+    await next;
+    await session.close();
+  });
+  it("treats a process removed by the sandbox as already closed", async () => {
+    const f = await fixture();
+    const session = await f.open();
+    const remove = vi.spyOn(f.client, "deleteProcess").mockRejectedValue(new SandboxAgentError(404, undefined, new Response(null, { status: 404 })));
+    await session.close();
+    await session.close();
+    expect(remove).toHaveBeenCalledOnce();
+  });
+  it("allows a later close to retry cleanup after the server recovers", async () => {
+    const f = await fixture();
+    const session = await f.open();
+    const lookup = vi.spyOn(f.client, "getProcess").mockRejectedValue(new Error("offline"));
+    await expect(session.close()).rejects.toThrow("offline");
+    lookup.mockRestore();
+    await Promise.all([session.close(), session.close()]);
+    expect(f.requests.filter((path) => path.includes("/kill"))).toHaveLength(1);
+    expect(f.requests.at(-1)).toBe("DELETE /v1/processes/p");
+    await expect(session.send("closed")).rejects.toThrow("closed");
+  });
+  it("retries transient cleanup failures even if initialization never returns a session", async () => {
+    const f = await fixture();
+    f.state.failFollow = true;
+    vi.spyOn(f.client, "getProcess").mockRejectedValueOnce(new Error("offline"));
+    await expect(f.open()).rejects.toThrow("SSE unavailable");
+    expect(f.state.running).toBe(false);
+    expect(f.requests.at(-1)).toBe("DELETE /v1/processes/p");
+  });
+  it.each([
+    [{ errors: ["Operation aborted", "Turn stopped"] }, "Operation aborted\nTurn stopped"],
+    [{ error_message: "Model unavailable" }, "Model unavailable"],
+  ] as const)("preserves native result diagnostics %o", async (details, message) => {
+    const f = await fixture();
+    const session = await f.open();
+    const turn = session.send("fail");
+    const event = { type: "result", subtype: "error_during_execution", is_error: true, ...details };
+    f.emit(event);
+    await expect(turn).rejects.toMatchObject({ message, cause: event });
+    await session.close();
+  });
   it("ignores late approvals and sends one native interrupt", async () => {
     const f = await fixture();
     let approve!: (choice: boolean) => void;
@@ -195,7 +302,7 @@ describe("Qoder native stream-json", () => {
     await session.cancel();
     await session.cancel();
     approve(true);
-    expect(f.writes.at(-1)?.request).toEqual({ type: "interrupt", subtype: "interrupt" });
+    expect(f.writes.at(-1)?.request).toEqual({ type: "interrupt", subtype: "interrupt", cancel_queued: true });
     f.emit({ type: "control_response", response: { request_id: "interrupt-1", subtype: "success" } }, { ...result, is_error: true, result: "cancelled" });
     await expect(turn).rejects.toThrow("cancelled");
     expect(f.writes).toHaveLength(3);

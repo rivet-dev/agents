@@ -44,7 +44,7 @@ export const qoderSession = actor({
 			c.vars.running = true;
 			try {
 				const env = cliEnv();
-				const sandbox = await openSandbox(c);
+				const sandbox = await openSandbox(c, c.abortSignal);
 				const [session] = await c.db.execute<{ cli_session_id: string | null }>(
 					"SELECT cli_session_id FROM session WHERE id = 1",
 				);
@@ -86,17 +86,20 @@ export const qoderSession = actor({
 
 // docs:start sandbox
 // Connects to this session's sandbox. The first prompt creates it.
-async function openSandbox(c: SandboxActorContext & { db: RawAccess }): Promise<Sandbox> {
+async function openSandbox(c: SandboxActorContext & { db: RawAccess }, signal: AbortSignal): Promise<Sandbox> {
+	signal.throwIfAborted();
 	const sandboxId = await savedSandboxId(c.db);
 	let sandbox = sandboxId ? await provider.connect(c, sandboxId) : undefined;
 	if (!sandbox) {
 		// A new sandbox has none of the earlier files, so the conversation starts over too.
+		signal.throwIfAborted();
 		const created = await provider.create(c);
 		await c.db.execute("UPDATE session SET sandbox_id = ?, cli_session_id = NULL WHERE id = 1", created);
 		sandbox = await provider.connect(c, created);
 		if (!sandbox) throw new Error(`Sandbox ${created} was not found right after it was created.`);
 	}
-	const install = await sandbox.exec(INSTALL, { cwd: sandbox.cwd, timeoutMs: 120_000 });
+	signal.throwIfAborted();
+	const install = await sandbox.exec(INSTALL, { cwd: sandbox.cwd, signal, timeoutMs: 120_000 });
 	if (install.timedOut || install.exitCode !== 0) {
 		throw new UserError("Installing Qoder CLI failed. Check Node.js, npm and registry access in the sandbox.");
 	}

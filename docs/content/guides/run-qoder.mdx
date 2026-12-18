@@ -9,7 +9,7 @@ import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
 
 <Diagram
   id="run-qoder"
-  label="Your app calls prompt on the qoderSession Actor for that session. The Actor calls create or connect on the sandbox adapter to get its sandbox on E2B. The adapter's exec runs qodercli -p in the sandbox, and Qoder CLI contacts the Qoder service. The adapter passes the output back to the Actor through onData, and the Actor broadcasts each event to your app as an output event. The Actor keeps the transcript and the sandbox id. The numbers show the order of the calls. There is one Actor and one sandbox per session."
+  label="Your app calls prompt on the qoderSession Actor for that session. The Actor calls create or connect on the sandbox adapter to get its sandbox on E2B. The adapter's exec runs qodercli -p in the sandbox, and Qoder CLI contacts the Qoder service. The adapter passes the output back to the Actor through onStdout, and the Actor broadcasts each event to your app as an output event. The Actor keeps the transcript and the sandbox id. The numbers show the order of the calls. There is one Actor and one sandbox per session."
   stackLabel="One per session"
   width={940}
   nodes={[
@@ -24,7 +24,7 @@ import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
     { from: "actor", to: "adapter", fromOffset: -12, toOffset: -12, label: "`create`, `connect`", step: 2 },
     { from: "adapter", to: "sandbox", label: "`exec` runs `qodercli -p`", step: 3 },
     { from: "sandbox", to: "model", label: "model calls", step: 4 },
-    { from: "adapter", to: "actor", kind: "reply", fromOffset: 12, toOffset: 12, label: "`onData`", labelAt: [572, 160], step: 5 },
+    { from: "adapter", to: "actor", kind: "reply", fromOffset: 12, toOffset: 12, label: "`onStdout`", labelAt: [572, 160], step: 5 },
     { from: "actor", to: "app", kind: "reply", fromSide: "top", toSide: "top", via: [[395, 40], [95, 40]], label: "`output` events", step: 6 },
   ]}
 />
