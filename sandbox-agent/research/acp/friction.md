@@ -287,3 +287,10 @@ Update this file continuously during the migration.
 - Owner: Unassigned.
 - Status: resolved
 - Links: `server/packages/sandbox-agent/src/router.rs`, `server/packages/sandbox-agent/src/desktop_runtime.rs`, `sdks/typescript/src/client.ts`, `frontend/packages/inspector/src/components/debug/DesktopTab.tsx`
+
+### Qoder CLI
+
+Use `qodercli --acp` for both PATH discovery and the managed npm launcher.
+The desktop editor can own the shorter `qoder` command on macOS. Qoder CLI
+1.0.18 responds to initialize on stdio and advertises its own login method.
+Keep model selection dynamic and leave bypass permissions disabled.

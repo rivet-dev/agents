@@ -117,7 +117,7 @@ fn parse_json(bytes: &[u8]) -> Value {
 #[tokio::test]
 async fn agent_process_matrix_smoke_and_jsonrpc_conformance() {
     let native_agents = ["claude", "codex", "opencode"];
-    let agent_process_only_agents = ["pi", "cursor"];
+    let agent_process_only_agents = ["pi", "cursor", "qoder"];
     let agents: Vec<&str> = native_agents
         .iter()
         .chain(agent_process_only_agents.iter())

@@ -105,6 +105,10 @@
               "href": "/sandbox-agent/docs/agents/opencode"
             },
             {
+              "title": "Qoder CLI",
+              "href": "/sandbox-agent/docs/agents/qoder"
+            },
+            {
               "title": "Cursor",
               "href": "/sandbox-agent/docs/agents/cursor"
             },

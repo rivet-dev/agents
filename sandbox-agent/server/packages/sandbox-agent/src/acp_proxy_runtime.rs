@@ -603,6 +603,18 @@ async fn annotate_agent_stderr(mut value: Value, runtime: &AdapterRuntime) -> Va
 }
 
 fn annotate_agent_error(agent: AgentId, mut value: Value) -> Value {
+    if agent == AgentId::Qoder {
+        if let Some(Value::String(message)) = value.pointer_mut("/error/message") {
+            if message
+                .to_ascii_lowercase()
+                .contains("authentication required")
+            {
+                message.push_str(
+                    " Run `qodercli login` or set QODER_PERSONAL_ACCESS_TOKEN in the sandbox.",
+                );
+            }
+        }
+    }
     if agent != AgentId::Pi {
         return value;
     }
@@ -650,3 +662,7 @@ fn now_ms() -> i64 {
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
 }
+
+#[cfg(all(test, unix))]
+#[path = "qoder_test.rs"]
+mod qoder_test;

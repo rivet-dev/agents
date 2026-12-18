@@ -26,6 +26,7 @@ pub enum AgentId {
     Amp,
     Pi,
     Cursor,
+    Qoder,
     Mock,
 }
 
@@ -38,6 +39,7 @@ impl AgentId {
             AgentId::Amp => "amp",
             AgentId::Pi => "pi",
             AgentId::Cursor => "cursor",
+            AgentId::Qoder => "qoder",
             AgentId::Mock => "mock",
         }
     }
@@ -50,6 +52,7 @@ impl AgentId {
             AgentId::Amp => "amp",
             AgentId::Pi => "pi",
             AgentId::Cursor => "cursor-agent",
+            AgentId::Qoder => "qodercli",
             AgentId::Mock => "mock",
         }
     }
@@ -62,6 +65,7 @@ impl AgentId {
             "amp" => Some(AgentId::Amp),
             "pi" => Some(AgentId::Pi),
             "cursor" => Some(AgentId::Cursor),
+            "qoder" => Some(AgentId::Qoder),
             "mock" => Some(AgentId::Mock),
             _ => None,
         }
@@ -75,6 +79,7 @@ impl AgentId {
             AgentId::Amp,
             AgentId::Pi,
             AgentId::Cursor,
+            AgentId::Qoder,
             AgentId::Mock,
         ]
     }
@@ -87,7 +92,7 @@ impl AgentId {
             AgentId::Amp => Some("amp-acp"),
             AgentId::Pi => Some("pi-acp"),
             AgentId::Cursor => Some("cursor-agent-acp"),
-            AgentId::Mock => None,
+            AgentId::Qoder | AgentId::Mock => None,
         }
     }
 
@@ -99,7 +104,17 @@ impl AgentId {
             AgentId::Amp => Some("amp-acp"),
             AgentId::Pi => Some("pi-acp"),
             AgentId::Cursor => Some("cursor-agent-acp"),
+            AgentId::Qoder => Some("qodercli"),
             AgentId::Mock => None,
+        }
+    }
+
+    fn process_args(self) -> Vec<String> {
+        match self {
+            AgentId::Opencode => vec!["acp".into()],
+            // The desktop editor also ships a "qoder" command. Use the CLI-specific binary.
+            AgentId::Qoder => vec!["--acp".into()],
+            _ => Vec::new(),
         }
     }
 
@@ -451,11 +466,7 @@ impl AgentManager {
         }
 
         if let Some(bin) = agent.agent_process_binary_hint().and_then(find_in_path) {
-            let args = if agent == AgentId::Opencode {
-                vec!["acp".to_string()]
-            } else {
-                Vec::new()
-            };
+            let args = agent.process_args();
             let spec = AgentProcessLaunchSpec {
                 program: bin,
                 args,
@@ -533,7 +544,7 @@ impl AgentManager {
                 install_opencode(&path, self.platform, options.version.as_deref())?
             }
             AgentId::Amp => install_amp(&path, self.platform, options.version.as_deref())?,
-            AgentId::Pi | AgentId::Cursor => {
+            AgentId::Pi | AgentId::Cursor | AgentId::Qoder => {
                 return Ok(None);
             }
             AgentId::Mock => {
@@ -865,7 +876,7 @@ impl AgentManager {
                 self.install_npm_agent_process_package(
                     agent,
                     &package,
-                    &[],
+                    &agent.process_args(),
                     &HashMap::new(),
                     InstallSource::Fallback,
                     options
@@ -1648,6 +1659,71 @@ mod tests {
         }
     }
 
+    #[test]
+    fn qoder_is_a_builtin_agent() {
+        assert_eq!(AgentId::parse("qoder"), Some(AgentId::Qoder));
+        assert!(AgentId::all().contains(&AgentId::Qoder));
+        assert_eq!(AgentId::Qoder.as_str(), "qoder");
+        assert_eq!(AgentId::Qoder.binary_name(), "qodercli");
+        assert_eq!(AgentId::Qoder.process_args(), ["--acp"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qoder_uses_cli_and_never_launches_the_desktop_editor() {
+        let _lock = env_lock().lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let manager = AgentManager::with_platform(temp.path(), Platform::LinuxX64);
+        let _path = EnvVarGuard::set("PATH", temp.path().as_os_str());
+        write_exec(&temp.path().join("qoder"), "#!/bin/sh\nexit 1\n");
+        assert!(manager.resolve_agent_process(AgentId::Qoder).is_err());
+        let cli = temp.path().join("qodercli");
+        write_exec(&cli, "#!/bin/sh\nprintf '%s' \"$*\"\n");
+        let spec = manager.resolve_agent_process(AgentId::Qoder).unwrap();
+        assert_eq!(spec.program, cli);
+        assert_eq!(spec.args, ["--acp"]);
+        assert!(
+            manager
+                .install(AgentId::Qoder, InstallOptions::default())
+                .unwrap()
+                .already_installed
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qoder_installs_and_reuses_the_pinned_cli_without_a_registry() {
+        let _lock = env_lock().lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let manager = AgentManager::with_platform(temp.path(), Platform::LinuxX64);
+        write_fake_npm(&temp.path().join("npm"));
+        let paths =
+            std::env::join_paths([temp.path(), Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
+        let _path = EnvVarGuard::set("PATH", &paths);
+        let installed = manager
+            .install(AgentId::Qoder, InstallOptions::default())
+            .unwrap();
+        assert_eq!(installed.artifacts.len(), 1);
+        assert_eq!(installed.artifacts[0].version.as_deref(), Some("1.2.1"));
+        let spec = manager.resolve_agent_process(AgentId::Qoder).unwrap();
+        assert!(spec.args.is_empty());
+        let cli = npm_bin_path(
+            &manager.agent_process_storage_dir(AgentId::Qoder),
+            "qodercli",
+        );
+        write_exec(&cli, "#!/bin/sh\nprintf '%s' \"$*\"\n");
+        assert_eq!(
+            Command::new(spec.program).output().unwrap().stdout,
+            b"--acp"
+        );
+        assert!(
+            manager
+                .install(AgentId::Qoder, InstallOptions::default())
+                .unwrap()
+                .already_installed
+        );
+    }
+
     fn write_fake_npm(path: &Path) {
         write_exec(
             path,
@@ -1670,7 +1746,7 @@ while [ "$#" -gt 0 ]; do
 done
 [ -n "$prefix" ] || exit 1
 mkdir -p "$prefix/node_modules/.bin"
-for bin in claude-code-acp codex-acp amp-acp pi-acp cursor-agent-acp; do
+for bin in claude-code-acp codex-acp amp-acp pi-acp cursor-agent-acp qodercli; do
   echo '#!/usr/bin/env sh' > "$prefix/node_modules/.bin/$bin"
   echo 'exit 0' >> "$prefix/node_modules/.bin/$bin"
   chmod +x "$prefix/node_modules/.bin/$bin"

@@ -1,0 +1,20 @@
+---
+title: "Qoder CLI"
+description: "Run Qoder CLI in a sandbox."
+---
+
+Install Qoder CLI inside the sandbox with `sandbox-agent install-agent qoder`.
+If `qodercli` is already on the server's PATH, Sandbox Agent uses it directly.
+The desktop editor's `qoder` command alone is insufficient. If installation
+fails, check that Node.js and npm are available.
+
+Sign in with `qodercli login` as the user running Sandbox Agent or set
+`QODER_PERSONAL_ACCESS_TOKEN` in the server environment before startup.
+For authentication errors, check the [Qoder sign-in instructions](https://docs.qoder.com/cli/authentication).
+
+```typescript
+const session = await client.createSession({ agent: "qoder" });
+```
+
+Model and mode choices depend on the installed CLI and your account.
+The launcher keeps Qoder's default permission checks enabled.
