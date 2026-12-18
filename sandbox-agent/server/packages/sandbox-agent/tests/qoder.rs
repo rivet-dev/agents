@@ -2,14 +2,18 @@
 
 use std::{env, fs, os::unix::fs::PermissionsExt, time::Duration};
 
-use axum::{body::Body, http::Request, Router};
+use axum::{
+    body::Body,
+    http::{Request, StatusCode},
+    Router,
+};
 use http_body_util::BodyExt;
 use sandbox_agent::router::{build_router, AppState, AuthConfig};
 use sandbox_agent_agent_management::agents::{AgentId, AgentManager};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-async fn request(app: &Router, path: &str, body: Option<Value>) -> Value {
+async fn call(app: &Router, path: &str, body: Option<Value>) -> (StatusCode, Value) {
     let request = Request::builder()
         .method(if body.is_some() { "POST" } else { "GET" })
         .uri(path)
@@ -22,8 +26,62 @@ async fn request(app: &Router, path: &str, body: Option<Value>) -> Value {
         .unwrap();
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    assert!(status.is_success(), "{path}: {status} {bytes:?}");
-    serde_json::from_slice(&bytes).unwrap()
+    (status, serde_json::from_slice(&bytes).unwrap())
+}
+
+async fn request(app: &Router, path: &str, body: Option<Value>) -> Value {
+    let (status, value) = call(app, path, body).await;
+    assert!(status.is_success(), "{path}: {status} {value}");
+    value
+}
+
+async fn answer_permissions(app: &Router, session_id: &str) {
+    for decision in ["once", "always", "deny", "always", "always"] {
+        let id = loop {
+            let list = request(app, "/opencode/permission", None).await;
+            if let Some(item) = list
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|item| item["sessionID"] == session_id)
+            {
+                let metadata = &item["metadata"];
+                if decision == "deny" {
+                    assert_eq!(item["permission"], "read");
+                    assert_eq!(item["patterns"], json!(["*.md"]));
+                    assert_eq!(metadata, &json!({"source":"legacy"}));
+                } else {
+                    assert_eq!(metadata["toolCall"]["toolCallId"], "t");
+                    assert_eq!(metadata["toolCall"]["title"], "Read");
+                    assert_eq!(metadata["toolCall"]["rawInput"]["path"], "README.md");
+                    assert_eq!(
+                        metadata["options"][1],
+                        json!({
+                            "optionId":"proceed_once", "kind":"allow_once", "name":"Allow"
+                        })
+                    );
+                    if decision == "once" {
+                        assert_eq!(metadata["source"], "qoder");
+                    }
+                }
+                break item["id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let global = format!("/opencode/permission/{id}/reply");
+        let legacy = format!("/opencode/session/{session_id}/permissions/{id}");
+        if decision == "once" {
+            for (path, body) in [(&global, json!({})), (&legacy, json!({"response":"typo"}))] {
+                assert_eq!(call(app, path, Some(body)).await.0, StatusCode::BAD_REQUEST);
+            }
+        }
+        let response = if decision == "deny" {
+            request(app, &legacy, Some(json!({"response":decision}))).await
+        } else {
+            request(app, &global, Some(json!({"reply":decision}))).await
+        };
+        assert_eq!(response, true);
+    }
 }
 
 // Keep the environment and OpenCode database isolated in this test executable.
@@ -44,6 +102,28 @@ for method, result in [("initialize", {"protocolVersion": 1}), ("session/new", {
     assert msg["method"] == method
     if method == "session/prompt":
         assert msg["params"]["sessionId"] == "qoder-test"
+        if msg["params"]["prompt"][0]["text"] == "permissions":
+            options = [
+                {"optionId":"cancel","kind":"reject_once","name":"Deny"},
+                {"optionId":"proceed_once","kind":"allow_once","name":"Allow"},
+                {"optionId":"proceed_always","kind":"allow_always","name":"Always"},
+            ]
+            for index, expected in enumerate(["proceed_once", "proceed_always", "cancel", None, None]):
+                choices = options[:2] if index == 3 else options
+                if index == 4:
+                    choices = options + [{"optionId":"yolo","kind":"allow_always","name":"Bypass"}]
+                params = {"sessionId":"qoder-test","options":choices}
+                if index == 2:
+                    params.update(permission="read", patterns=["*.md"], metadata={"source":"legacy"})
+                else:
+                    params["toolCall"] = {"toolCallId":"t","title":"Read","rawInput":{"path":"README.md"}}
+                    if index == 0:
+                        params["metadata"] = {"source":"qoder"}
+                print(json.dumps({"jsonrpc":"2.0","id":100+index,"method":"session/request_permission","params":params}), flush=True)
+                reply = json.loads(sys.stdin.readline())
+                assert reply["id"] == 100+index
+                outcome = {"outcome":"selected","optionId":expected} if expected else {"outcome":"cancelled"}
+                assert reply["result"] == {"outcome":outcome}, reply
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 "#).unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
@@ -110,8 +190,23 @@ for method, result in [("initialize", {"protocolVersion": 1}), ("session/new", {
             session["id"].as_str().unwrap()
         );
         let mut prompt = selection;
-        prompt["parts"] = json!([{"type":"text","text":"hello"}]);
-        let reply = request(&app, &path, Some(prompt)).await;
+        let permissions = prompt.get("model").is_some();
+        let text = if permissions { "permissions" } else { "hello" };
+        prompt["parts"] = json!([{"type":"text","text":text}]);
+        let turn = request(&app, &path, Some(prompt));
+        let reply = if permissions {
+            let (reply, ()) = tokio::join!(turn, async {
+                tokio::time::timeout(
+                    Duration::from_secs(8),
+                    answer_permissions(&app, session["id"].as_str().unwrap()),
+                )
+                .await
+                .unwrap()
+            });
+            reply
+        } else {
+            turn.await
+        };
         assert_eq!(reply["info"]["agent"], "qoder");
         assert_eq!(reply["info"]["providerID"], "qoder");
         assert_eq!(reply["info"]["modelID"], "default");
