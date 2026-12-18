@@ -33,7 +33,11 @@ To run Qoder directly, follow the [native Qoder CLI guide](/guides/run-qoder). F
 
 ## Native streaming sessions
 
-Use `createQoderSession` when your application needs Qoder's original events and interactive tool approvals. This helper starts one `qodercli` process in the sandbox, sends JSON lines through the process input API, and reads output over SSE. It requires a Linux or macOS sandbox with the process API enabled. Install and authenticate the CLI first.
+Use `createQoderSession` when your application needs Qoder's original events and interactive tool approvals. The helper starts `qodercli --sdk` in the sandbox, sends JSON lines through the process input API, and reads output over SSE.
+
+Use a Linux or macOS sandbox with `/bin/bash`, Node.js, and the process API enabled. The CLI must support SDK daemon protocol v2. The managed installation uses Qoder CLI 1.2.1. If an older CLI is already installed, run `sandbox-agent install-agent qoder --reinstall`.
+
+The launcher reads `QODER_PERSONAL_ACCESS_TOKEN` inside the sandbox and passes it to Qoder over local stdin. If the variable is unset, Qoder reads the saved CLI login. Keep credentials out of session options and prompts.
 
 ```typescript
 import { createQoderSession } from "sandbox-agent";

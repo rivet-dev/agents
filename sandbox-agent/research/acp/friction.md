@@ -300,3 +300,13 @@ The OpenCode compatibility API needs a model before session creation. Offer
 installation uses its private npm binary for interactive login because the
 launcher always adds `--acp`. Qoder CLI 1.2.1 creates `.auth/machine_id` before
 sign-in. Only a configured PAT or a nonempty `.auth/user` indicates credentials.
+
+Qoder's permission requests use opaque option IDs. Return the matching ID in
+`result.outcome.optionId` and cancel when an OpenCode decision maps to more
+than one option. For example, two `allow_always` options can grant different
+scopes. Preserve the tool call and choices in the OpenCode request metadata.
+
+The separate native TypeScript helper uses SDK daemon protocol v2. Qoder CLI
+1.2.1 only supports interactive tool approvals with streaming JSON input in
+SDK mode. Pass the stream flags to `daemon.open_session`. Set `QODER_CLI_TEST_BIN`
+to the absolute CLI path to exercise the handshake without an account.

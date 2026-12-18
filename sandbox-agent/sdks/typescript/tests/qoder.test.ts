@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -20,8 +20,19 @@ async function fixture() {
   let seq = 0;
   const writes: { message?: { content: unknown }; request?: { type: string } }[] = [];
   const requests: string[] = [];
+  const daemon: QoderEvent[] = [];
+  let fragments = Buffer.alloc(0);
   let launch: unknown;
-  const state = { path: "/opt/managed cli/qodercli", running: true, init: true, failFollow: false, failWrite: false };
+  const state = {
+    path: "/opt/managed cli/qodercli",
+    running: true,
+    init: true,
+    failFollow: false,
+    failWrite: false,
+    maxInputBytesPerRequest: 65536,
+    protocol: 2,
+    startupOutput: "",
+  };
   let cachedPath: string | undefined;
   const encoder = new TextEncoder();
   function chunk(bytes: Uint8Array, source = "stdout", sequence = ++seq) {
@@ -42,6 +53,7 @@ async function fixture() {
       if (cachedPath === undefined || url.searchParams.get("no_cache") === "true") cachedPath = state.path;
       return Response.json({ installed: !!state.path, path: cachedPath });
     }
+    if (path === "/v1/processes/config") return Response.json({ maxInputBytesPerRequest: state.maxInputBytesPerRequest });
     if (path === "/v1/processes") {
       launch = body;
       return Response.json({ id: "p" });
@@ -53,6 +65,7 @@ async function fixture() {
         new ReadableStream({
           start(c) {
             stream = c;
+            if (state.startupOutput) chunk(encoder.encode(state.startupOutput));
             options?.signal?.addEventListener("abort", () => {
               try {
                 c.close();
@@ -65,12 +78,30 @@ async function fixture() {
     }
     if (path === "/v1/processes/p/input") {
       if (state.failWrite) throw new Error("stdin failed");
-      expect(body.encoding).toBe("utf8");
-      expect(body.data.endsWith("\n")).toBe(true);
-      const message = JSON.parse(body.data);
-      writes.push(message);
-      if (message.request?.type === "initialize" && state.init) emit(init);
-      return Response.json({ bytesWritten: Buffer.byteLength(body.data) });
+      const bytes = Buffer.from(body.data, body.encoding);
+      if (bytes.length > state.maxInputBytesPerRequest) return new Response(null, { status: 413 });
+      fragments = Buffer.concat([fragments, bytes]);
+      if (fragments.at(-1) !== 10) return Response.json({ bytesWritten: bytes.length });
+      const message = JSON.parse(fragments.toString("utf8"));
+      fragments = Buffer.alloc(0);
+      const success = { subtype: "success", request_id: message.request_id };
+      if (message.request?.type === "daemon.initialize") {
+        daemon.push(message);
+        if (state.startupOutput) return Response.json({ bytesWritten: bytes.length });
+        if (state.protocol === 0) chunk(encoder.encode("Usage: qodercli [options] [command] [query...]\n"));
+        else
+          emit({
+            type: "control_response",
+            response: { ...success, response: { daemon_protocol_version: state.protocol, capabilities: ["multi_session_v2"] } },
+          });
+      } else if (message.request?.type === "daemon.open_session") {
+        daemon.push(message);
+        emit({ type: "control_response", session_id: "session-1", response: success });
+      } else {
+        writes.push(message);
+        if (message.request?.type === "initialize" && state.init) emit(init);
+      }
+      return Response.json({ bytesWritten: bytes.length });
     }
     if (path === "/v1/processes/p/kill") {
       state.running = false;
@@ -85,6 +116,7 @@ async function fixture() {
     client,
     state,
     writes,
+    daemon,
     requests,
     chunk,
     emit,
@@ -115,26 +147,41 @@ describe("Qoder native stream-json", () => {
     const events: QoderEvent[] = [];
     const session = await f.open({ resume: "session-1", model: "model", onEvent: (event) => events.push(event) });
     expect(f.launch()).toEqual({
-      command: f.state.path,
+      command: "/bin/bash",
       cwd,
       tty: false,
       interactive: true,
-      args: [
-        "--print",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--permission-prompt-tool",
-        "stdio",
-        "--include-partial-messages",
-        "--resume",
-        "session-1",
-        "--model",
-        "model",
-      ],
+      args: ["-c", expect.any(String), "qoder", f.state.path],
     });
-    expect(f.writes[0]).toEqual({ type: "control_request", request_id: "init", request: { type: "initialize", subtype: "initialize" } });
+    expect(f.daemon).toMatchObject([
+      { request: { type: "daemon.initialize", daemon_protocol_version: 2, auth: { type: "qodercli" }, capabilities: ["multi_session_v2"] } },
+      {
+        request: {
+          type: "daemon.open_session",
+          cwd,
+          worker_args: [
+            "--print",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--permission-prompt-tool",
+            "stdio",
+            "--include-partial-messages",
+            "--resume",
+            "session-1",
+            "--model",
+            "model",
+          ],
+        },
+      },
+    ]);
+    expect(f.writes[0]).toEqual({
+      session_id: "session-1",
+      type: "control_request",
+      request_id: "init",
+      request: { type: "initialize", subtype: "initialize" },
+    });
     const prompt = "--help 'quoted' $(echo wrong)\n第二行";
     const first = session.send(prompt);
     await expect(session.send("race")).rejects.toThrow("active turn");
@@ -167,6 +214,65 @@ describe("Qoder native stream-json", () => {
     expect(f.requests.some((p) => p.includes("/acp") || p.includes("/opencode"))).toBe(false);
     await expect(session.send("closed")).rejects.toThrow("closed");
   });
+  it("chunks multibyte prompts and approved inputs at the configured byte limit", async () => {
+    const f = await fixture();
+    f.state.maxInputBytesPerRequest = 4093;
+    const session = await f.open({ canUseTool: () => true });
+    const text = "中文😀".repeat(8000);
+    const turn = session.send(text);
+    f.emit({ ...permission, request: { ...permission.request, input: { text } } });
+    await vi.waitFor(() => expect(f.writes).toHaveLength(3));
+    expect(f.writes[1]).toMatchObject({ session_id: "session-1", message: { content: [{ text }] } });
+    expect(f.writes[2]).toMatchObject({ response: { response: { updatedInput: { text } } } });
+    f.emit(result);
+    await turn;
+    const next = session.send("again");
+    f.emit({ ...result, session_id: "other", result: "wrong" }, result);
+    expect(await next).toEqual(result);
+    await session.close();
+  });
+  it("rejects an oversized native frame before sending any bytes and accepts the next prompt", async () => {
+    const f = await fixture();
+    const session = await f.open();
+    const encode = vi.spyOn(TextEncoder.prototype, "encode").mockReturnValueOnce(new Uint8Array(64 * 1024 * 1024 + 2));
+    try {
+      await expect(session.send("oversized")).rejects.toThrow("64 MiB");
+    } finally {
+      encode.mockRestore();
+    }
+    expect(f.writes).toHaveLength(1);
+    const next = session.send("retry");
+    await vi.waitFor(() => expect(f.writes).toHaveLength(2));
+    f.emit(result);
+    expect(await next).toEqual(result);
+    await session.close();
+  });
+  it.each([0, 1])("rejects incompatible CLI protocol %s before opening a worker", async (protocol) => {
+    const f = await fixture();
+    f.state.protocol = protocol;
+    await expect(f.open()).rejects.toThrow(/protocol/i);
+    expect(f.daemon).toHaveLength(1);
+    expect(f.state.running).toBe(false);
+  });
+  it.each(["Usage: qodercli\n", "Usage: qodercli"])("recognizes older CLI output replayed at subscription time (%j)", async (output) => {
+    const f = await fixture();
+    f.state.startupOutput = output;
+    f.state.running = false;
+    await expect(f.open()).rejects.toThrow(/install-agent qoder --reinstall/);
+    expect(f.requests.at(-1)).toBe("DELETE /v1/processes/p");
+  });
+  it("fails immediately when the daemon reports a failed worker", async () => {
+    const f = await fixture();
+    const session = await f.open();
+    const turn = session.send("work");
+    f.emit({
+      type: "status_event",
+      status: "daemon.session_updated",
+      data: { local_session_id: "session-1", state: "failed", error: { message: "worker exited" } },
+    });
+    await expect(turn).rejects.toThrow("worker exited");
+    await session.close();
+  });
   it.each(["allow", "deny", "absent", "throws"])("handles permission decision %s", async (decision) => {
     const f = await fixture();
     const session = await f.open({
@@ -183,6 +289,7 @@ describe("Qoder native stream-json", () => {
     f.emit(permission);
     await vi.waitFor(() => expect(f.writes).toHaveLength(3));
     expect(f.writes[2]).toEqual({
+      session_id: "session-1",
       type: "control_response",
       response: {
         request_id: "permission-1",
@@ -345,7 +452,7 @@ describe("Qoder native stream-json", () => {
     f.state.path = "/new/bin/qodercli";
     const session = await f.open();
     try {
-      expect(f.launch()).toMatchObject({ command: f.state.path });
+      expect(f.launch()).toMatchObject({ args: expect.arrayContaining([f.state.path]) });
     } finally {
       await session.close();
     }
@@ -371,11 +478,23 @@ it.runIf(process.platform !== "win32" && existsSync(binaryPath))("round-trips a 
     `#!/usr/bin/env node
 const assert=require("node:assert/strict");
 if(process.argv.includes("--version")){console.log("1.2.1");process.exit(0);}
-assert(!process.argv.includes("--acp"));
+assert.deepEqual(process.argv.slice(2),["--sdk"]);
+assert.equal(process.env.QODER_PERSONAL_ACCESS_TOKEN,undefined);
 const emit=(frame)=>console.log(JSON.stringify(frame));
 const done=(result)=>emit({type:"result",session_id:"native",result,subtype:"success"});
 require("node:readline").createInterface({input:process.stdin}).on("line",line=>{
  const msg=JSON.parse(line);
+ const success={subtype:"success",request_id:msg.request_id};
+ if(msg.request?.type==="daemon.initialize"){
+   assert.deepEqual(msg.request.auth,{type:"accessToken",accessToken:"fixture-pat"});
+   return emit({type:"control_response",response:{...success,response:{daemon_protocol_version:2,capabilities:["multi_session_v2"]}}});
+ }
+ if(msg.request?.type==="daemon.open_session"){
+   assert.equal(require("node:fs").realpathSync(msg.request.cwd),process.cwd());
+   assert(msg.request.worker_args.includes("--permission-prompt-tool"));
+   return emit({type:"control_response",session_id:"native",response:success});
+ }
+ assert.equal(msg.session_id,"native");
  if(msg.request?.type==="initialize"){
    emit({type:"control_response",response:{subtype:"success",request_id:msg.request_id}});
  }else if(msg.type==="user"){
@@ -396,7 +515,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
   const client = await SandboxAgent.start({
     sandbox: local({
       binaryPath,
-      env: { HOME: home, XDG_DATA_HOME: home, PATH: `${home}:${process.env.PATH}`, QODER_PERSONAL_ACCESS_TOKEN: "", QODER_CONFIG_DIR: home },
+      env: { HOME: home, XDG_DATA_HOME: home, PATH: `${home}:${process.env.PATH}`, QODER_PERSONAL_ACCESS_TOKEN: "fixture-pat", QODER_CONFIG_DIR: home },
     }),
   });
   try {
@@ -411,6 +530,7 @@ require("node:readline").createInterface({input:process.stdin}).on("line",line=>
       expect((await session.send("你好")).result).toBe("allow");
       expect(session.sessionId).toBe("native");
       expect(events[0].message).toEqual({ content: "你好" });
+      expect((await session.send("😀".repeat(20000))).result).toBe("allow");
       const turn = session.send("wait");
       await vi.waitFor(() => expect(events.at(-1)?.message).toEqual({ content: "wait" }));
       await session.cancel();
@@ -483,6 +603,37 @@ it("keeps the session usable after an error result", async () => {
   expect(await second).toEqual(result);
   await session.close();
 });
+
+// Exercise the actual installed CLI up to authentication without starting a paid turn.
+const realCli = process.env.QODER_CLI_TEST_BIN ?? "";
+it.runIf(process.platform !== "win32" && !!realCli && existsSync(binaryPath))(
+  "negotiates with Qoder CLI in an isolated logged-out sandbox",
+  async () => {
+    const home = mkdtempSync(join(tmpdir(), "qoder-offline-"));
+    symlinkSync(realCli, join(home, "qodercli"));
+    const client = await SandboxAgent.start({
+      sandbox: local({
+        binaryPath,
+        env: {
+          HOME: home,
+          XDG_DATA_HOME: home,
+          QODER_CONFIG_DIR: home,
+          PATH: `${home}:${process.env.PATH}`,
+          QODER_PERSONAL_ACCESS_TOKEN: "",
+          QODER_SDK_AUTH_PAYLOAD_FILE: "",
+        },
+      }),
+    });
+    try {
+      await expect(createQoderSession(client, { cwd: home })).rejects.toMatchObject({ cause: { type: "result", terminal_reason: "auth_required" } });
+      expect((await client.listProcesses()).processes).toHaveLength(0);
+    } finally {
+      await client.destroySandbox();
+      rmSync(home, { recursive: true, force: true });
+    }
+  },
+  30000,
+);
 
 // Explicit opt-in because these turns use a real Qoder account.
 it.runIf(process.env.QODER_LIVE_TEST === "1" && !!process.env.QODER_PERSONAL_ACCESS_TOKEN)(

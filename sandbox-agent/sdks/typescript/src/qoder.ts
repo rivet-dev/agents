@@ -1,4 +1,4 @@
-import { type ProcessLogSubscription, type SandboxAgent, SandboxAgentError } from "./client.ts";
+import { bytesToBase64, type ProcessLogSubscription, type SandboxAgent, SandboxAgentError } from "./client.ts";
 import type { ProcessLogEntry } from "./types.ts";
 
 export type QoderEvent = { type: string; [key: string]: unknown };
@@ -31,8 +31,32 @@ export interface QoderSession {
 
 type ProcessClient = Pick<
   SandboxAgent,
-  "getAgent" | "getProcessLogs" | "createProcess" | "followProcessLogs" | "getProcess" | "sendProcessInput" | "killProcess" | "deleteProcess"
+  | "getAgent"
+  | "getProcessConfig"
+  | "getProcessLogs"
+  | "createProcess"
+  | "followProcessLogs"
+  | "getProcess"
+  | "sendProcessInput"
+  | "killProcess"
+  | "deleteProcess"
 >;
+
+const upgradeHint = "Qoder CLI must support SDK daemon protocol v2. Run sandbox-agent install-agent qoder --reinstall.";
+
+// The daemon reads a saved login but requires a literal PAT in its handshake.
+// Fill it in on the sandbox side only. Keep the CLI as the tracked PID so
+// killProcess terminates it directly. Never pass a token through argv or HTTP.
+const launchQoder = `if [ -z "$QODER_PERSONAL_ACCESS_TOKEN" ]; then exec "$1" --sdk; fi
+IFS= read -r hello || exit 1
+exec env -u QODER_PERSONAL_ACCESS_TOKEN "$1" --sdk < <(
+  node -e '
+    const hello = JSON.parse(process.argv[1]);
+    const accessToken = process.env.QODER_PERSONAL_ACCESS_TOKEN.trim();
+    if (accessToken) hello.request.auth = { type: "accessToken", accessToken };
+    console.log(JSON.stringify(hello));
+  ' "$hello" && exec env -u QODER_PERSONAL_ACCESS_TOKEN cat 2>/dev/null
+)`;
 
 /** Run one native Qoder JSONL conversation over the Sandbox Agent process API. */
 export async function createQoderSession(client: ProcessClient, options: QoderSessionOptions): Promise<QoderSession> {
@@ -41,6 +65,9 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
   // A CLI installed outside the server cannot invalidate its cached executable path.
   const agent = await client.getAgent("qoder", { config: true, noCache: true });
   if (!agent.path) throw new Error("Qoder CLI not found. Run sandbox-agent install-agent qoder.");
+  const { maxInputBytesPerRequest } = await client.getProcessConfig();
+  if (!Number.isSafeInteger(maxInputBytesPerRequest) || maxInputBytesPerRequest < 1) throw new Error("Invalid process input limit");
+  const chunkSize = Math.min(maxInputBytesPerRequest, 65536);
   const args = [
     "--print",
     "--input-format",
@@ -53,15 +80,21 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
   ];
   if (options.resume) args.push("--resume", options.resume);
   if (options.model) args.push("--model", options.model);
-  const { id } = await client.createProcess({ command: agent.path, args, cwd: options.cwd, interactive: true, tty: false });
-  let sessionId = options.resume;
+  const { id } = await client.createProcess({
+    command: "/bin/bash",
+    args: ["-c", launchQoder, "qoder", agent.path],
+    cwd: options.cwd,
+    interactive: true,
+    tty: false,
+  });
+  let sessionId: string | undefined;
   let subscription: ProcessLogSubscription | undefined;
   let closing: Promise<void> | undefined;
   let writeTail = Promise.resolve();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let monitor: ReturnType<typeof setTimeout> | undefined;
   let terminalError: Error | undefined;
-  let pending: { resolve: (event: QoderEvent) => void; reject: (error: Error) => void; init: boolean } | undefined;
+  let pending: { resolve: (event: QoderEvent) => void; reject: (error: Error) => void; init?: string } | undefined;
   let interrupt: string | undefined;
   let counter = 0;
   const permissions = new Map<string, symbol>();
@@ -106,11 +139,28 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
   }
   // Concurrent HTTP requests can reach stdin out of order. Recheck revocable
   // controls when they reach the front of the queue, after earlier writes.
-  function write(value: unknown, valid?: () => boolean) {
+  function write(value: QoderEvent, valid?: () => boolean) {
     writeTail = writeTail.then(async () => {
       if (terminalError) throw terminalError;
       if (valid && !valid()) return;
-      await client.sendProcessInput(id, { encoding: "utf8", data: `${JSON.stringify(value)}\n` });
+      const data = `${JSON.stringify(sessionId ? { ...value, session_id: sessionId } : value)}\n`;
+      const bytes = new TextEncoder().encode(data);
+      // Qoder limits the entire encoded frame, excluding the terminating newline.
+      if (bytes.length - 1 > 64 * 1024 * 1024) {
+        const error = new Error("Qoder SDK input exceeds the 64 MiB frame limit");
+        if (value.type !== "user") throw error;
+        finish(value, error);
+        return;
+      }
+      if (bytes.length <= chunkSize) {
+        await client.sendProcessInput(id, { encoding: "utf8", data });
+        return;
+      }
+      // Finish the entire line before any interrupt or subsequent permission response.
+      for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        if (terminalError) throw terminalError;
+        await client.sendProcessInput(id, { encoding: "base64", data: bytesToBase64(bytes.subarray(offset, offset + chunkSize)) });
+      }
     });
     return writeTail;
   }
@@ -156,14 +206,21 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
   }
   function receive(event: QoderEvent) {
     if (!event || typeof event.type !== "string") throw new Error("Malformed Qoder event");
-    if (typeof event.session_id === "string" && event.session_id) sessionId = event.session_id;
+    if (event.type === "protocol_error") throw new Error(String(event.message || "Qoder protocol error"));
+    if (event.type === "keep_alive") return;
+    if (event.type === "status_event" && event.status === "daemon.session_updated") {
+      const data = event.data as { local_session_id: string; state: string; error?: { message?: string } };
+      if (data.local_session_id === sessionId && data.state === "failed") throw new Error(data.error?.message || "Qoder worker failed");
+      return;
+    }
+    if (sessionId && event.session_id && event.session_id !== sessionId) return;
     if (event.type === "control_request") {
       void permission(event).catch(fail);
     } else if (event.type === "control_cancel_request" || event.type === "control_cancel") {
       permissions.delete(String(event.request_id));
     } else if (event.type === "control_response") {
       const response = event.response as { request_id: string; subtype: string; error?: string; response?: { cancelled?: string[] } };
-      if (response.request_id === "init" && pending?.init) {
+      if (pending?.init && response.request_id === pending.init) {
         if (response.subtype !== "success") throw new Error(response.error || "Qoder initialization failed");
         finish(event);
       } else if (interrupt && response.request_id === interrupt) {
@@ -182,6 +239,12 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
       }
     }
   }
+  function receiveLine(line: string) {
+    if (!line.trim()) return;
+    // Older CLIs can print usage before we even subscribe to the log replay.
+    if (!sessionId && !line.trimStart().startsWith("{")) throw new Error(upgradeHint);
+    receive(JSON.parse(line));
+  }
   function log(entry: ProcessLogEntry) {
     if (terminalError || entry.sequence <= sequence) return;
     if (entry.sequence !== sequence + 1) throw new Error("Qoder process output was lost");
@@ -194,7 +257,7 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
     buffered += decoder.decode(bytes, { stream: true });
     const lines = buffered.split("\n");
     buffered = lines.pop() ?? "";
-    for (const line of lines) if (line.trim()) receive(JSON.parse(line));
+    for (const line of lines) receiveLine(line);
   }
   // Process log SSE stays open even after a child exits.
   async function checkExit() {
@@ -204,7 +267,7 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
       // Drain buffered output that may still be in flight on the SSE connection.
       const logs = await client.getProcessLogs(id, { since: sequence });
       for (const entry of logs.entries) log(entry);
-      if (buffered.trim()) receive(JSON.parse(buffered + decoder.decode()));
+      receiveLine(buffered + decoder.decode());
       throw new Error(
         /not logged in|authentication required|QoderAuthError|QODER_PERSONAL_ACCESS_TOKEN/i.test(diagnostics)
           ? "Run qodercli login or set QODER_PERSONAL_ACCESS_TOKEN in the sandbox."
@@ -213,7 +276,7 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
     }
     monitor = setTimeout(() => void checkExit().catch(fail), 1000);
   }
-  function request(value: unknown, init = false): Promise<QoderEvent> {
+  function request(value: QoderEvent, init?: string): Promise<QoderEvent> {
     if (terminalError) return Promise.reject(terminalError);
     if (pending) return Promise.reject(new Error("Qoder already has an active turn"));
     return new Promise((resolve, reject) => {
@@ -226,7 +289,23 @@ export async function createQoderSession(client: ProcessClient, options: QoderSe
     subscription = await client.followProcessLogs(id, log);
     void subscription.closed.then(() => fail(new Error("Qoder log stream closed")), fail);
     void checkExit().catch(fail);
-    await request({ type: "control_request", request_id: "init", request: { type: "initialize", subtype: "initialize" } }, true);
+    const initialize = (request_id: string, payload: QoderEvent) => request({ type: "control_request", request_id, request: payload }, request_id);
+    const hello = await initialize("daemon", {
+      type: "daemon.initialize",
+      daemon_protocol_version: 2,
+      sdk_version: "sandbox-agent",
+      capabilities: ["multi_session_v2"],
+      auth: { type: "qodercli" },
+    });
+    const negotiated = (hello.response as { response?: { daemon_protocol_version: number; capabilities: string[] } }).response;
+    if (negotiated?.daemon_protocol_version !== 2 || !negotiated.capabilities?.includes("multi_session_v2")) {
+      throw new Error(upgradeHint);
+    }
+    // The daemon resolves relative paths from the process cwd, already set above.
+    const opened = await initialize("open", { type: "daemon.open_session", cwd: options.cwd.startsWith("/") ? options.cwd : ".", worker_args: args });
+    if (typeof opened.session_id !== "string" || !opened.session_id) throw new Error("Missing Qoder session ID");
+    sessionId = opened.session_id;
+    await initialize("init", { type: "initialize", subtype: "initialize" });
   } catch (error) {
     await close().catch(() => {});
     throw error;
