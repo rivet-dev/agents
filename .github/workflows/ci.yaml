@@ -66,6 +66,7 @@ jobs:
         working-directory: sandbox-agent
         run: |
           cargo test -p sandbox-agent-agent-management
+          cargo test -p sandbox-agent --test qoder
           cargo test -p sandbox-agent --test v1_api
           cargo test -p sandbox-agent --test v1_agent_process_matrix
           cargo test -p sandbox-agent --lib
