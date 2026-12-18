@@ -294,3 +294,9 @@ Use `qodercli --acp` for both PATH discovery and the managed npm launcher.
 The desktop editor can own the shorter `qoder` command on macOS. Qoder CLI
 1.0.18 responds to initialize on stdio and advertises its own login method.
 Keep model selection dynamic and leave bypass permissions disabled.
+
+The OpenCode compatibility API needs a model before session creation. Offer
+`qoder/default` there and let the CLI choose the actual model. A managed
+installation uses its private npm binary for interactive login because the
+launcher always adds `--acp`. Qoder CLI 1.2.1 creates `.auth/machine_id` before
+sign-in. Only a configured PAT or a nonempty `.auth/user` indicates credentials.

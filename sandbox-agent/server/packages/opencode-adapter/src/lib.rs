@@ -3491,6 +3491,7 @@ fn provider_to_agent(provider_id: &str) -> String {
         "codex" => "codex".to_string(),
         "claude" => "claude".to_string(),
         "opencode" => "opencode".to_string(),
+        "qoder" => "qoder".to_string(),
         _ => "mock".to_string(),
     }
 }
@@ -3553,7 +3554,7 @@ fn default_model_for_provider(provider_id: &str) -> Option<&'static str> {
     match provider_id {
         "mock" => Some("mock"),
         "amp" => Some("smart"),
-        "claude" => Some("default"),
+        "claude" | "qoder" => Some("default"),
         "codex" => Some("gpt-5"),
         _ => None,
     }
@@ -3578,6 +3579,7 @@ fn default_for_agent(agent: &str) -> Option<(&'static str, &'static str)> {
         "mock" => Some(("mock", "mock")),
         "amp" => Some(("amp", "smart")),
         "claude" => Some(("claude", "default")),
+        "qoder" => Some(("qoder", "default")),
         "codex" => Some(("codex", "gpt-5")),
         _ => None,
     }

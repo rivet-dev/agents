@@ -307,6 +307,22 @@ impl AgentManager {
             .join(agent.as_str())
     }
 
+    /// The managed launcher always adds --acp, so interactive login needs the CLI itself.
+    pub fn qoder_login_command(&self) -> String {
+        let cli = npm_bin_path(
+            &self.agent_process_storage_dir(AgentId::Qoder),
+            AgentId::Qoder.binary_name(),
+        );
+        if !self.agent_process_path(AgentId::Qoder).is_file() || !cli.is_file() {
+            return "qodercli login".into();
+        }
+        if cfg!(windows) {
+            format!(r#""{}" login"#, cli.display())
+        } else {
+            format!("'{}' login", shell_escape(&cli.to_string_lossy()))
+        }
+    }
+
     pub fn list_status(&self) -> Vec<AgentInstallStatus> {
         AgentId::all()
             .iter()
@@ -1695,14 +1711,18 @@ mod tests {
     fn qoder_installs_and_reuses_the_pinned_cli_without_a_registry() {
         let _lock = env_lock().lock().unwrap();
         let temp = tempfile::tempdir().unwrap();
-        let manager = AgentManager::with_platform(temp.path(), Platform::LinuxX64);
+        let manager =
+            AgentManager::with_platform(temp.path().join("user's data"), Platform::LinuxX64);
         write_fake_npm(&temp.path().join("npm"));
         let paths =
             std::env::join_paths([temp.path(), Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
         let _path = EnvVarGuard::set("PATH", &paths);
+        let detected = || crate::testing::detect_system_agents(manager.install_dir());
+        assert!(!detected().contains(&AgentId::Qoder));
         let installed = manager
             .install(AgentId::Qoder, InstallOptions::default())
             .unwrap();
+        assert!(detected().contains(&AgentId::Qoder));
         assert_eq!(installed.artifacts.len(), 1);
         assert_eq!(installed.artifacts[0].version.as_deref(), Some("1.2.1"));
         let spec = manager.resolve_agent_process(AgentId::Qoder).unwrap();
@@ -1716,6 +1736,13 @@ mod tests {
             Command::new(spec.program).output().unwrap().stdout,
             b"--acp"
         );
+        let login = Command::new("sh")
+            .arg("-c")
+            .arg(manager.qoder_login_command())
+            .output()
+            .unwrap();
+        assert!(login.status.success());
+        assert_eq!(login.stdout, b"login");
         assert!(
             manager
                 .install(AgentId::Qoder, InstallOptions::default())
@@ -1858,8 +1885,8 @@ exit 0
                 .expect("write agent process launcher");
         }
 
-        // Pi, Cursor, and Mock only need agent process launchers.
-        for agent in [AgentId::Pi, AgentId::Cursor, AgentId::Mock] {
+        // These agents only need agent process launchers.
+        for agent in [AgentId::Pi, AgentId::Cursor, AgentId::Qoder, AgentId::Mock] {
             fs::write(manager.agent_process_path(agent), b"stub")
                 .expect("write agent process launcher");
         }
@@ -1870,6 +1897,7 @@ exit 0
             AgentId::Opencode,
             AgentId::Pi,
             AgentId::Cursor,
+            AgentId::Qoder,
             AgentId::Mock,
         ] {
             let result = manager

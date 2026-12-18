@@ -1,5 +1,5 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reqwest::blocking::Client;
@@ -7,7 +7,7 @@ use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::StatusCode;
 use thiserror::Error;
 
-use crate::agents::AgentId;
+use crate::agents::{AgentId, AgentManager};
 use crate::credentials::{
     extract_all_credentials, AuthType, CredentialExtractionOptions, ExtractedCredentials,
     ProviderCredentials,
@@ -49,7 +49,7 @@ struct HealthCheckCache {
 pub fn test_agents_from_env() -> Result<Vec<TestAgentConfig>, TestAgentConfigError> {
     let raw_agents = env::var(AGENTS_ENV).unwrap_or_default();
     let mut agents = if raw_agents.trim().is_empty() {
-        detect_system_agents()
+        detect_system_agents(&default_install_dir())
     } else {
         let mut agents = Vec::new();
         for entry in raw_agents.split(',') {
@@ -58,15 +58,7 @@ pub fn test_agents_from_env() -> Result<Vec<TestAgentConfig>, TestAgentConfigErr
                 continue;
             }
             if trimmed == "all" {
-                agents.extend([
-                    AgentId::Claude,
-                    AgentId::Codex,
-                    AgentId::Opencode,
-                    AgentId::Amp,
-                    AgentId::Pi,
-                    AgentId::Cursor,
-                    AgentId::Qoder,
-                ]);
+                agents.extend(testable_agents());
                 continue;
             }
             let agent = AgentId::parse(trimmed)
@@ -301,22 +293,22 @@ where
     })
 }
 
-fn detect_system_agents() -> Vec<AgentId> {
-    let candidates = [
-        AgentId::Claude,
-        AgentId::Codex,
-        AgentId::Opencode,
-        AgentId::Amp,
-        AgentId::Pi,
-        AgentId::Cursor,
-        AgentId::Qoder,
-    ];
-    let install_dir = default_install_dir();
-    candidates
-        .into_iter()
+fn testable_agents() -> impl Iterator<Item = AgentId> {
+    AgentId::all()
+        .iter()
+        .copied()
+        .filter(|id| *id != AgentId::Mock)
+}
+
+pub(crate) fn detect_system_agents(install_dir: &Path) -> Vec<AgentId> {
+    let manager = AgentManager::new(install_dir).ok();
+    testable_agents()
         .filter(|agent| {
+            // Also keep native-only installs eligible for lazy adapter installation.
             let binary = agent.binary_name();
-            find_in_path(binary) || install_dir.join(binary).exists()
+            manager.as_ref().is_some_and(|m| m.is_installed(*agent))
+                || find_in_path(binary)
+                || install_dir.join(binary).exists()
         })
         .collect()
 }

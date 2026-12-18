@@ -99,6 +99,25 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 pub(super) type PinBoxSseStream = crate::acp_proxy_runtime::PinBoxSseStream;
 
+fn qoder_credentials_available() -> bool {
+    let env = |key| std::env::var(key).ok().filter(|s| !s.trim().is_empty());
+    if env("QODER_PERSONAL_ACCESS_TOKEN").is_some() {
+        return true;
+    }
+    // Qoder stores its opaque login record separately from machine_id, which
+    // it creates even on an unauthenticated launch. Never read the token.
+    let config = env("QODER_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+        let home = env("QODER_CLI_HOME")
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)?;
+        let name = env("QODER_CONFIG_DIR_NAME").unwrap_or_else(|| ".qoder".into());
+        Some(home.join(name))
+    });
+    config.is_some_and(|dir| {
+        fs::metadata(dir.join(".auth/user")).is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
+}
+
 pub(super) fn credentials_available_for(
     agent: AgentId,
     has_anthropic: bool,
@@ -108,7 +127,8 @@ pub(super) fn credentials_available_for(
         AgentId::Claude | AgentId::Amp => has_anthropic,
         AgentId::Codex => has_openai,
         AgentId::Opencode => has_anthropic || has_openai,
-        AgentId::Pi | AgentId::Cursor | AgentId::Qoder => true,
+        AgentId::Pi | AgentId::Cursor => true,
+        AgentId::Qoder => qoder_credentials_available(),
         AgentId::Mock => true,
     }
 }
@@ -650,7 +670,16 @@ pub(super) fn build_provider_payload_for_opencode(_state: &Arc<AppState>) -> Val
     for &agent in agents {
         let agent_str = agent.as_str();
 
-        let options = fallback_config_options(agent);
+        // OpenCode needs a selectable model before session creation. Keep the
+        // synthetic default out of the native API, where Qoder supplies its own choices.
+        let options = if agent == AgentId::Qoder {
+            vec![json!({
+                "category": "model", "currentValue": "default",
+                "options": [{"value": "default", "name": "Qoder Default"}]
+            })]
+        } else {
+            fallback_config_options(agent)
+        };
         let model_option = options
             .iter()
             .find(|opt| opt.get("category").and_then(Value::as_str) == Some("model"));

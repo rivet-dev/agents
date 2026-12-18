@@ -31,10 +31,12 @@ for turn in range(3):
         assert read()["method"] == "session/cancel"
         send(id=prompt["id"], result={"stopReason":"cancelled"})
         break
+    send(method="session/update", params={"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"t","title":"Read file","kind":"read","status":"pending"}})
     send(id=100+turn,method="session/request_permission",params={"sessionId":"s","toolCall":{"toolCallId":"t"},"options":[{"optionId":"allow","kind":"allow_once","name":"Allow"},{"optionId":"deny","kind":"reject_once","name":"Deny"}]})
     response = read()
     assert response["id"] == 100+turn
     assert response["result"]["outcome"]["optionId"] == ["allow","deny"][turn]
+    send(method="session/update", params={"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"t","status":["completed","failed"][turn]}})
     send(id=prompt["id"], result={"stopReason":"end_turn"})
 "#).unwrap();
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -73,7 +75,13 @@ async fn exercise_session(proxy: &AcpProxyRuntime, cwd: &std::path::Path) {
             let message = if turn == 2 {
                 json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":"s"}})
             } else {
+                let tool = events.next().await.unwrap();
+                assert_eq!(tool["params"]["update"]["sessionUpdate"], "tool_call");
                 let request = events.next().await.unwrap();
+                assert_eq!(
+                    request["params"]["toolCall"]["toolCallId"],
+                    tool["params"]["update"]["toolCallId"]
+                );
                 assert_eq!(request["method"], "session/request_permission");
                 let option = if turn == 0 { "allow" } else { "deny" };
                 json!({"jsonrpc":"2.0","id":request["id"],"result":{"outcome":{"outcome":"selected","optionId":option}}})
@@ -82,6 +90,17 @@ async fn exercise_session(proxy: &AcpProxyRuntime, cwd: &std::path::Path) {
                 proxy.post("q", None, message).await.unwrap(),
                 ProxyPostOutcome::Accepted
             ));
+            if turn != 2 {
+                let update = events.next().await.unwrap();
+                assert_eq!(
+                    update["params"]["update"]["sessionUpdate"],
+                    "tool_call_update"
+                );
+                assert_eq!(
+                    update["params"]["update"]["status"],
+                    if turn == 0 { "completed" } else { "failed" }
+                );
+            }
         };
         let (result, ()) = tokio::join!(proxy.post("q", None, prompt), interact);
         let ProxyPostOutcome::Response(response) = result.unwrap() else {
@@ -98,14 +117,39 @@ async fn exercise_session(proxy: &AcpProxyRuntime, cwd: &std::path::Path) {
 
 #[test]
 fn qoder_login_hint_preserves_the_original_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let manager = AgentManager::new(dir.path()).unwrap();
     let error = json!({"error":{"code":-32000,"message":"Authentication required"}});
-    let result = annotate_agent_error(AgentId::Qoder, error.clone());
+    let result = annotate_agent_error(&manager, AgentId::Qoder, error.clone());
     assert_eq!(result["error"]["code"], -32000);
     assert!(result["error"]["message"]
         .as_str()
         .unwrap()
+        .contains("`qodercli login`"));
+    assert!(result["error"]["message"]
+        .as_str()
+        .unwrap()
         .contains("QODER_PERSONAL_ACCESS_TOKEN"));
-    assert_eq!(annotate_agent_error(AgentId::Codex, error.clone()), error);
+    assert_eq!(
+        annotate_agent_error(&manager, AgentId::Codex, error.clone()),
+        error
+    );
+    let launcher = manager.agent_process_path(AgentId::Qoder);
+    let cli = manager
+        .agent_process_storage_dir(AgentId::Qoder)
+        .join("node_modules/.bin/qodercli");
+    std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    std::fs::write(launcher, "").unwrap();
+    std::fs::write(&cli, "").unwrap();
+    let managed = annotate_agent_error(&manager, AgentId::Qoder, error.clone());
+    assert!(managed["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("'{}' login", cli.display())));
+
     let other = json!({"error":{"message":"invalid model"}});
-    assert_eq!(annotate_agent_error(AgentId::Qoder, other.clone()), other);
+    assert_eq!(
+        annotate_agent_error(&manager, AgentId::Qoder, other.clone()),
+        other
+    );
 }
