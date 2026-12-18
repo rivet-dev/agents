@@ -30,3 +30,33 @@ Model and mode choices depend on the installed CLI and your account. In OpenCode
 The launcher keeps Qoder's default permission checks enabled.
 
 To run Qoder directly, follow the [native Qoder CLI guide](/guides/run-qoder). For a managed installation, `GET /v1/agents/qoder?config=true` returns the CLI executable in `path`. Run that executable with `--list-models` to see the models available to your account.
+
+## Native streaming sessions
+
+Use `createQoderSession` when your application needs Qoder's original events and interactive tool approvals. This helper starts one `qodercli` process in the sandbox, sends JSON lines through the process input API, and reads output over SSE. It requires a Linux or macOS sandbox with the process API enabled. Install and authenticate the CLI first.
+
+```typescript
+import { createQoderSession } from "sandbox-agent";
+
+const native = await createQoderSession(client, {
+  cwd: "/workspace",
+  onEvent(event) {
+    console.log(event.type);
+  },
+  // Deny requests until your application has collected explicit approval.
+  canUseTool: async () => false,
+});
+
+try {
+  const first = await native.send("Summarize the project structure.");
+  const followUp = await native.send("Which directory contains the tests?");
+  console.log(first.result, followUp.result, native.sessionId);
+} finally {
+  await native.close();
+}
+```
+
+- Send one prompt at a time. Use `native.cancel()` to interrupt a running turn. Wait for the current `send()` to settle before starting another.
+- A tool request is approved only when `canUseTool` returns `true`. Missing callbacks and callback errors deny the request. The CLI's own permission rules still apply.
+- Save `native.sessionId` and pass it as `resume` when reopening the conversation in the same sandbox and working directory. Qoder owns the transcript. These events are separate from the SDK session history.
+- The default prompt deadline is 30 minutes. Set `timeoutMs` to change it. A timeout or broken event stream closes the process. Always await `close()` when finished.

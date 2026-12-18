@@ -128,6 +128,8 @@ await restored.prompt([{ type: "text", text: "Continue from previous context." }
 await sdk.destroySession(restored.id);
 ```
 
+For [native Qoder streaming sessions](/sandbox-agent/docs/agents/qoder#native-streaming-sessions), use `createQoderSession(sdk, { cwd })` to receive original CLI events and handle tool approvals.
+
 ## Session configuration
 
 Set model, mode, or thought level at creation or on an existing session:
