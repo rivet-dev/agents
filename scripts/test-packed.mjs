@@ -115,6 +115,7 @@ for (const entry of [
 	"e2b.js",
 	"daytona.js",
 	"freestyle.js",
+	"rock.js",
 ]) {
 	if (!adapterFiles.includes(entry))
 		throw new Error(`packed sandbox adapter is missing dist/${entry}`);
@@ -127,6 +128,8 @@ const script = [
 	'if (durable.piDurable !== pi.pi) throw new Error("@rivet-dev/pi/durable does not export piDurable() as pi()");',
 	'const adapter = await import("@rivet-dev/sandbox-adapter");',
 	'if (typeof adapter.runRemoteProcess !== "function") throw new Error("@rivet-dev/sandbox-adapter does not export runRemoteProcess()");',
+	'const rock = await import("@rivet-dev/sandbox-adapter/rock");',
+	'if (typeof rock.rockProvider !== "function") throw new Error("missing rockProvider()");',
 ].join("\n");
 await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
 	cwd: fixture,

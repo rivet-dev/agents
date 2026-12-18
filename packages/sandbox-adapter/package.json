@@ -46,6 +46,10 @@
 			"types": "./dist/daytona.d.ts",
 			"default": "./dist/daytona.js"
 		},
+		"./rock": {
+			"types": "./dist/rock.d.ts",
+			"default": "./dist/rock.js"
+		},
 		"./docker": {
 			"types": "./dist/docker.d.ts",
 			"default": "./dist/docker.js"
