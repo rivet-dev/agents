@@ -19,8 +19,8 @@ export interface SandboxExecOptions {
 	timeoutMs?: number;
 	/** Aborting kills the process and rejects `exec` with `Error("aborted")`. */
 	signal?: AbortSignal;
-	/** Receives stdout and stderr chunks as the sandbox reports them. */
-	onData?: (chunk: Uint8Array) => void;
+	/** Receives output chunks. Providers that distinguish stdout and stderr can label the stream. */
+	onData?: (chunk: Uint8Array, stream?: "stdout" | "stderr") => void;
 }
 
 export interface SandboxExecResult {

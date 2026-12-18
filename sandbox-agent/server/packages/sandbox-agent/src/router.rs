@@ -2500,20 +2500,17 @@ async fn get_v1_process_logs(
         since,
     };
 
-    let entries = runtime.logs(&id, filter).await?;
-    let response_entries: Vec<ProcessLogEntry> =
-        entries.iter().cloned().map(map_process_log_line).collect();
-
     if query.follow.unwrap_or(false) {
-        let rx = runtime.subscribe_logs(&id).await?;
-        let replay_stream = stream::iter(response_entries.into_iter().map(|entry| {
-            Ok::<axum::response::sse::Event, Infallible>(
-                axum::response::sse::Event::default()
-                    .event("log")
-                    .id(entry.sequence.to_string())
-                    .data(serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string())),
-            )
-        }));
+        let (entries, rx) = runtime.follow_logs(&id, filter).await?;
+        let replay_stream =
+            stream::iter(entries.into_iter().map(map_process_log_line).map(|entry| {
+                Ok::<axum::response::sse::Event, Infallible>(
+                    axum::response::sse::Event::default()
+                        .event("log")
+                        .id(entry.sequence.to_string())
+                        .data(serde_json::to_string(&entry).unwrap_or_else(|_| "{}".to_string())),
+                )
+            }));
 
         let requested_stream_copy = requested_stream;
         let follow_stream = BroadcastStream::new(rx).filter_map(move |item| {
@@ -2545,10 +2542,11 @@ async fn get_v1_process_logs(
         return Ok(response.into_response());
     }
 
+    let entries = runtime.logs(&id, filter).await?;
     Ok(Json(ProcessLogsResponse {
         process_id: id,
         stream: requested_stream,
-        entries: response_entries,
+        entries: entries.into_iter().map(map_process_log_line).collect(),
     })
     .into_response())
 }

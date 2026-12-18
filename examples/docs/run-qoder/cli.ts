@@ -36,7 +36,6 @@ export interface CliEvent {
 }
 
 export function readEvent(line: string): CliEvent | undefined {
-	// The adapter delivers stderr diagnostics on the same stream as JSON output.
 	try {
 		const event = JSON.parse(line);
 		if (typeof event?.type === "string") return event;
@@ -71,7 +70,8 @@ export async function runQoder(
 		env,
 		signal,
 		timeoutMs: PROMPT_TIMEOUT_MS,
-		onData(chunk) {
+		onData(chunk, stream) {
+			if (stream === "stderr") return;
 			pending += decoder.decode(chunk, { stream: true });
 			const lines = pending.split("\n");
 			pending = lines.pop() ?? "";

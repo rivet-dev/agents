@@ -156,9 +156,7 @@ struct ManagedProcess {
     max_log_bytes: usize,
     runtime: Mutex<ManagedRuntime>,
     status: RwLock<ManagedStatus>,
-    sequence: AtomicU64,
-    logs: Mutex<VecDeque<StoredLog>>,
-    total_log_bytes: Mutex<usize>,
+    logs: Mutex<LogBuffer>,
     log_tx: broadcast::Sender<ProcessLogLine>,
     stop_requested: AtomicBool,
 }
@@ -175,6 +173,13 @@ struct ManagedRuntime {
 enum ProcessStdin {
     Pipe(ChildStdin),
     Pty(tokio::fs::File),
+}
+
+#[derive(Debug, Default)]
+struct LogBuffer {
+    sequence: u64,
+    entries: VecDeque<StoredLog>,
+    total_bytes: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -294,9 +299,7 @@ impl ProcessRuntime {
                 exit_code: None,
                 exited_at_ms: None,
             }),
-            sequence: AtomicU64::new(1),
-            logs: Mutex::new(VecDeque::new()),
-            total_log_bytes: Mutex::new(0),
+            logs: Mutex::new(LogBuffer::default()),
             log_tx: broadcast::channel(512).0,
             stop_requested: AtomicBool::new(false),
         });
@@ -492,7 +495,20 @@ impl ProcessRuntime {
         id: &str,
         filter: ProcessLogFilter,
     ) -> Result<Vec<ProcessLogLine>, SandboxError> {
-        self.lookup_process(id).await?.read_logs(filter).await
+        let process = self.lookup_process(id).await?;
+        let logs = process.logs.lock().await;
+        Ok(logs.read(filter))
+    }
+
+    pub(crate) async fn follow_logs(
+        &self,
+        id: &str,
+        filter: ProcessLogFilter,
+    ) -> Result<(Vec<ProcessLogLine>, broadcast::Receiver<ProcessLogLine>), SandboxError> {
+        let process = self.lookup_process(id).await?;
+        // No writer can publish between the replay snapshot and subscription.
+        let logs = process.logs.lock().await;
+        Ok((logs.read(filter), process.log_tx.subscribe()))
     }
 
     pub async fn subscribe_logs(
@@ -728,6 +744,36 @@ pub struct ProcessLogFilter {
     pub since: Option<u64>,
 }
 
+impl LogBuffer {
+    fn read(&self, filter: ProcessLogFilter) -> Vec<ProcessLogLine> {
+        let mut entries: Vec<ProcessLogLine> = self
+            .entries
+            .iter()
+            .filter_map(|entry| {
+                if let Some(since) = filter.since {
+                    if entry.line.sequence <= since {
+                        return None;
+                    }
+                }
+                if stream_matches(entry.line.stream, filter.stream) {
+                    Some(entry.line.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if let Some(tail) = filter.tail {
+            if entries.len() > tail {
+                let start = entries.len() - tail;
+                entries = entries.split_off(start);
+            }
+        }
+
+        entries
+    }
+}
+
 impl ManagedProcess {
     async fn snapshot(&self) -> ProcessSnapshot {
         let status = self.status.read().await.clone();
@@ -754,33 +800,28 @@ impl ManagedProcess {
         }
 
         let stream = if self.tty { ProcessStream::Pty } else { stream };
+        let encoded = BASE64.encode(data);
+        // Both pipe readers publish here. Assign, store and broadcast in one order.
+        let mut logs = self.logs.lock().await;
+        logs.sequence += 1;
         let line = ProcessLogLine {
-            sequence: self.sequence.fetch_add(1, Ordering::Relaxed),
+            sequence: logs.sequence,
             stream,
             timestamp_ms: now_ms(),
-            data: BASE64.encode(data),
+            data: encoded,
             encoding: "base64",
         };
-        let stored = StoredLog {
+        logs.entries.push_back(StoredLog {
             line: line.clone(),
             byte_len: data.len(),
-        };
-
-        {
-            let mut logs = self.logs.lock().await;
-            let mut total = self.total_log_bytes.lock().await;
-            logs.push_back(stored);
-            *total += data.len();
-
-            while *total > self.max_log_bytes {
-                if let Some(front) = logs.pop_front() {
-                    *total = total.saturating_sub(front.byte_len);
-                } else {
-                    break;
-                }
-            }
+        });
+        logs.total_bytes += data.len();
+        while logs.total_bytes > self.max_log_bytes {
+            let Some(front) = logs.entries.pop_front() else {
+                break;
+            };
+            logs.total_bytes -= front.byte_len;
         }
-
         let _ = self.log_tx.send(line);
     }
 
@@ -829,38 +870,6 @@ impl ManagedProcess {
         }
 
         Ok(data.len())
-    }
-
-    async fn read_logs(
-        &self,
-        filter: ProcessLogFilter,
-    ) -> Result<Vec<ProcessLogLine>, SandboxError> {
-        let logs = self.logs.lock().await;
-
-        let mut entries: Vec<ProcessLogLine> = logs
-            .iter()
-            .filter_map(|entry| {
-                if let Some(since) = filter.since {
-                    if entry.line.sequence <= since {
-                        return None;
-                    }
-                }
-                if stream_matches(entry.line.stream, filter.stream) {
-                    Some(entry.line.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-
-        if let Some(tail) = filter.tail {
-            if entries.len() > tail {
-                let start = entries.len() - tail;
-                entries = entries.split_off(start);
-            }
-        }
-
-        Ok(entries)
     }
 
     async fn send_signal(&self, signal: i32) -> Result<(), SandboxError> {
@@ -1164,5 +1173,61 @@ pub fn decode_input_bytes(data: &str, encoding: &str) -> Result<Vec<u8>, Sandbox
         _ => Err(SandboxError::InvalidRequest {
             message: "encoding must be one of: base64, utf8, text".to_string(),
         }),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_output_has_the_same_contiguous_order_in_replay_and_live_logs() {
+        let runtime = ProcessRuntime::new();
+        let info = runtime
+            .start_process(ProcessStartSpec {
+                command: "/bin/sh".into(),
+                args: vec!["-c".into(), "exit 0".into()],
+                cwd: None,
+                env: HashMap::new(),
+                tty: false,
+                interactive: false,
+                owner: ProcessOwner::User,
+                restart_policy: None,
+            })
+            .await
+            .unwrap();
+        let process = runtime.lookup_process(&info.id).await.unwrap();
+        let filter = ProcessLogFilter {
+            stream: ProcessLogFilterStream::Combined,
+            tail: None,
+            since: None,
+        };
+        process.append_log(ProcessStream::Stdout, b"start").await;
+        let (snapshot, mut live) = runtime.follow_logs(&info.id, filter).await.unwrap();
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].sequence, 1);
+        let barrier = Arc::new(tokio::sync::Barrier::new(2));
+        let pump = |stream, data: &'static [u8]| {
+            let process = process.clone();
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                for _ in 0..128 {
+                    barrier.wait().await;
+                    process.append_log(stream, data).await;
+                }
+            })
+        };
+        let stdout = pump(ProcessStream::Stdout, &[b'x'; 8192]);
+        let stderr = pump(ProcessStream::Stderr, b"warning");
+        stdout.await.unwrap();
+        stderr.await.unwrap();
+        let replay = runtime.logs(&info.id, filter).await.unwrap();
+        assert_eq!(replay.len(), 257);
+        for (index, line) in replay.iter().enumerate().skip(1) {
+            let next = live.try_recv().unwrap();
+            assert_eq!(line.sequence, index as u64 + 1);
+            assert_eq!(next.sequence, line.sequence);
+            assert_eq!(next.stream, line.stream);
+        }
     }
 }

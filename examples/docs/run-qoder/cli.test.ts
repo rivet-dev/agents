@@ -5,6 +5,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Sandbox, SandboxExecResult } from "@rivet-dev/sandbox-adapter";
+import { e2bProvider } from "@rivet-dev/sandbox-adapter/e2b";
+import { Sandbox as E2BSandbox } from "e2b";
 import { type CliEvent, cliEnv, command, INSTALL, PROMPT_TIMEOUT_MS, runQoder } from "./cli";
 
 test("install once and pass the prompt and resume id literally to the native CLI", (t) => {
@@ -81,6 +83,29 @@ test("stream split UTF-8 and tool events, flush the last result and resume the s
 	assert.deepEqual(first, { sessionId: "abc", answer: "你好" });
 	assert.equal((await runQoder(sandbox, "next", first.sessionId, env, signal, output)).answer, "done");
 	assert.deepEqual(events.map((event) => event.type), ["system", "assistant", "result", "result"]);
+});
+
+test("E2B stderr cannot corrupt a split stdout event or supply a result", async (t) => {
+	const result = { type: "result", session_id: "real", result: "done" };
+	const stdout = JSON.stringify(result) + "\n";
+	const stderr = '{"type":"result","session_id":"wrong","result":"diagnostic"}\n';
+	t.mock.method(E2BSandbox, "connect", async () => ({
+		commands: {
+			async run(_command: string, callbacks: { onStdout(data: string): void; onStderr(data: string): void }) {
+				callbacks.onStdout(stdout.slice(0, 12));
+				callbacks.onStderr("warning\n");
+				callbacks.onStdout(stdout.slice(12));
+				callbacks.onStderr(stderr);
+				return { wait: async () => ({ ...ok, stdout, stderr }) };
+			},
+		},
+	}));
+	const sandbox = await e2bProvider().connect({ actorId: "test", client: () => undefined }, "sandbox");
+	assert.ok(sandbox);
+	const events: CliEvent[] = [];
+	const answer = await runQoder(sandbox, "prompt", null, env, signal, (event) => events.push(event));
+	assert.deepEqual(answer, { sessionId: "real", answer: "done" });
+	assert.deepEqual(events, [result]);
 });
 
 test("reject failed and incomplete turns even when the process exits cleanly", async () => {

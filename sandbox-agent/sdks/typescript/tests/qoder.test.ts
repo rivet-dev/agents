@@ -22,6 +22,7 @@ async function fixture() {
   const requests: string[] = [];
   let launch: unknown;
   const state = { path: "/opt/managed cli/qodercli", running: true, init: true, failFollow: false, failWrite: false };
+  let cachedPath: string | undefined;
   const encoder = new TextEncoder();
   function chunk(bytes: Uint8Array, source = "stdout", sequence = ++seq) {
     const entry = { sequence, stream: source, data: Buffer.from(bytes).toString("base64"), encoding: "base64", timestampMs: 0 };
@@ -38,7 +39,8 @@ async function fixture() {
     const body = options?.body ? JSON.parse(String(options.body)) : null;
     if (path === "/v1/agents/qoder") {
       expect(url.searchParams.get("config")).toBe("true");
-      return Response.json({ path: state.path });
+      if (cachedPath === undefined || url.searchParams.get("no_cache") === "true") cachedPath = state.path;
+      return Response.json({ installed: !!state.path, path: cachedPath });
     }
     if (path === "/v1/processes") {
       launch = body;
@@ -228,6 +230,18 @@ describe("Qoder native stream-json", () => {
     f.state.running = false;
     await expect(opening).rejects.toThrow("QODER_PERSONAL_ACCESS_TOKEN");
     expect(f.requests.at(-1)).toBe("DELETE /v1/processes/p");
+  });
+  it("discovers an external CLI installation after a cached miss without restarting the server", async () => {
+    const f = await fixture();
+    f.state.path = "";
+    await expect(f.open()).rejects.toThrow("install-agent qoder");
+    f.state.path = "/new/bin/qodercli";
+    const session = await f.open();
+    try {
+      expect(f.launch()).toMatchObject({ command: f.state.path });
+    } finally {
+      await session.close();
+    }
   });
   it("cleans up after failure to subscribe and reports missing installs", async () => {
     const f = await fixture();

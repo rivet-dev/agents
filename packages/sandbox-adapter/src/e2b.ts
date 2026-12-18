@@ -63,8 +63,8 @@ function e2bSandbox(sandbox: E2BSandbox, cwd: string): Sandbox {
 				envs: options.env,
 				// The SDK applies a 60 second deadline when this is undefined. 0 disables it.
 				timeoutMs: options.timeoutMs ?? 0,
-				onStdout: (data) => options.onData?.(Buffer.from(data)),
-				onStderr: (data) => options.onData?.(Buffer.from(data)),
+				onStdout: (data) => options.onData?.(Buffer.from(data), "stdout"),
+				onStderr: (data) => options.onData?.(Buffer.from(data), "stderr"),
 			});
 			const kill = () => void handle.kill();
 			options.signal?.addEventListener("abort", kill, { once: true });

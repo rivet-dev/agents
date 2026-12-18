@@ -38,7 +38,8 @@ type ProcessClient = Pick<
 export async function createQoderSession(client: ProcessClient, options: QoderSessionOptions): Promise<QoderSession> {
   const timeout = options.timeoutMs ?? 1_800_000;
   if (!Number.isSafeInteger(timeout) || timeout < 1 || timeout > 2_147_483_647) throw new Error("Invalid Qoder timeoutMs");
-  const agent = await client.getAgent("qoder", { config: true });
+  // A CLI installed outside the server cannot invalidate its cached executable path.
+  const agent = await client.getAgent("qoder", { config: true, noCache: true });
   if (!agent.path) throw new Error("Qoder CLI not found. Run sandbox-agent install-agent qoder.");
   const args = [
     "--print",
