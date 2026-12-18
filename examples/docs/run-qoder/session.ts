@@ -56,13 +56,15 @@ export const qoderSession = actor({
 					c.abortSignal,
 					(event) => c.broadcast("output", event),
 				);
-				// Save the id before returning so the next prompt can resume immediately.
-				await c.db.execute("UPDATE session SET cli_session_id = ? WHERE id = 1", sessionId);
-				await c.db.execute(
-					"INSERT INTO transcript (role, text) VALUES ('user', ?), ('assistant', ?)",
-					text,
-					answer,
-				);
+				// Advance the resume id and transcript together.
+				await c.db.transaction(async (tx) => {
+					await tx.execute("UPDATE session SET cli_session_id = ? WHERE id = 1", sessionId);
+					await tx.execute(
+						"INSERT INTO transcript (role, text) VALUES ('user', ?), ('assistant', ?)",
+						text,
+						answer,
+					);
+				});
 				return answer;
 			} finally {
 				c.vars.running = false;
@@ -94,7 +96,18 @@ async function openSandbox(c: SandboxActorContext & { db: RawAccess }, signal: A
 		// A new sandbox has none of the earlier files, so the conversation starts over too.
 		signal.throwIfAborted();
 		const created = await provider.create(c);
-		await c.db.execute("UPDATE session SET sandbox_id = ?, cli_session_id = NULL WHERE id = 1", created);
+		try {
+			signal.throwIfAborted();
+			await c.db.execute("UPDATE session SET sandbox_id = ?, cli_session_id = NULL WHERE id = 1", created);
+		} catch (error) {
+			// The Actor cannot clean up a sandbox whose id was never saved.
+			try {
+				await provider.destroy?.(c, created);
+			} catch (cleanupError) {
+				throw new AggregateError([error, cleanupError], `Could not save or delete sandbox ${created}.`);
+			}
+			throw error;
+		}
 		sandbox = await provider.connect(c, created);
 		if (!sandbox) throw new Error(`Sandbox ${created} was not found right after it was created.`);
 	}

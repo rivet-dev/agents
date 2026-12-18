@@ -3,10 +3,13 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
+import { test, type TestContext } from "node:test";
 import type { Sandbox, SandboxExecResult } from "@rivet-dev/sandbox-adapter";
 import { e2bProvider } from "@rivet-dev/sandbox-adapter/e2b";
-import { Sandbox as E2BSandbox } from "e2b";
+import { Sandbox as E2BSandbox, TimeoutError } from "e2b";
+import type { RawAccess } from "rivetkit/db";
+import { qoderSession } from "./session";
 import { type CliEvent, cliEnv, command, INSTALL, PROMPT_TIMEOUT_MS, runQoder } from "./cli";
 
 test("install once and pass the prompt and resume id literally to the native CLI", (t) => {
@@ -87,7 +90,7 @@ test("stream split UTF-8 and tool events, flush the last result and resume the s
 
 test("E2B stderr cannot corrupt a split stdout event or supply a result", async (t) => {
 	const result = { type: "result", session_id: "real", result: "done" };
-	const stdout = JSON.stringify(result) + "\n";
+	const stdout = `${JSON.stringify(result)}\n`;
 	const stderr = '{"type":"result","session_id":"wrong","result":"diagnostic"}\n';
 	t.mock.method(E2BSandbox, "connect", async () => ({
 		commands: {
@@ -125,6 +128,42 @@ test("existing E2B onData callbacks receive only bytes for both streams", async 
 	assert.equal(Buffer.concat(chunks).toString(), "outerr");
 });
 
+test("E2B waits for async output callbacks in stream order and propagates their errors", async (t) => {
+	t.mock.method(E2BSandbox, "connect", async () => ({
+		commands: {
+			async run(_command: string, callbacks: { onStdout(data: string): void | Promise<void>; onStderr(data: string): void | Promise<void> }) {
+				return {
+					async wait() {
+						await callbacks.onStdout("out");
+						await callbacks.onStderr("err");
+						return ok;
+					},
+				};
+			},
+		},
+	}));
+	const sandbox = await e2bProvider().connect({ actorId: "test", client: () => undefined }, "sandbox");
+	assert.ok(sandbox);
+	const seen: string[] = [];
+	await sandbox.exec("test", {
+		cwd: sandbox.cwd,
+		async onStdout() {
+			await new Promise<void>((resolve) => setImmediate(resolve));
+			seen.push("stdout");
+		},
+		async onData(chunk) {
+			const text = Buffer.from(chunk).toString();
+			if (text === "out") await new Promise<void>((resolve) => setImmediate(resolve));
+			seen.push(text);
+		},
+	});
+	assert.deepEqual(seen, ["stdout", "out", "err"]);
+	await assert.rejects(sandbox.exec("test", {
+		cwd: sandbox.cwd,
+		async onData() { throw new Error("output failed"); },
+	}), /output failed/);
+});
+
 for (const stage of ["before", "during"]) {
 	test(`abort ${stage} E2B startup never leaves a running Qoder process`, async (t) => {
 		const abort = new AbortController();
@@ -135,7 +174,7 @@ for (const stage of ["before", "during"]) {
 				async run() {
 					starts++;
 					abort.abort();
-					return { wait: async () => ok, kill: async () => { kills++; return true; } };
+					return { wait: async () => ok, kill: async () => { kills++; return true; }, disconnect: async () => {} };
 				},
 			},
 		}));
@@ -165,4 +204,96 @@ test("reject failed and incomplete turns even when the process exits cleanly", a
 	await assert.rejects(turn({}, { exitCode: 1 }), /failed/);
 	await assert.rejects(turn({}, { exitCode: 1, stderr: "Not logged in" }), /QODER_PERSONAL_ACCESS_TOKEN/);
 	await assert.rejects(turn({}, { exitCode: null, timedOut: true }), /timed out/);
+});
+
+test("abort while running retries a failed kill even when the stream times out", async (t) => {
+	const abort = new AbortController();
+	let kills = 0;
+	let disconnected = false;
+	t.mock.method(E2BSandbox, "connect", async () => ({
+		commands: {
+			run: async () => ({
+				async wait() {
+					abort.abort();
+					throw new TimeoutError("stream closed");
+				},
+				async disconnect() { disconnected = true; },
+				async kill() {
+					if (++kills === 1) throw new Error("temporary failure");
+					return true;
+				},
+			}),
+		},
+	}));
+	const sandbox = await e2bProvider().connect({ actorId: "test", client: () => undefined }, "sandbox");
+	assert.ok(sandbox);
+	await assert.rejects(sandbox.exec("test", { cwd: sandbox.cwd, signal: abort.signal, timeoutMs: 1 }), /aborted/);
+	assert.equal(kills, 2);
+	assert.equal(disconnected, true);
+});
+
+async function actorFixture(t: TestContext) {
+	const old = process.env.QODER_PERSONAL_ACCESS_TOKEN;
+	process.env.QODER_PERSONAL_ACCESS_TOKEN = "fixture";
+	const sql = new DatabaseSync(":memory:");
+	t.after(() => {
+		sql.close();
+		if (old === undefined) delete process.env.QODER_PERSONAL_ACCESS_TOKEN;
+		else process.env.QODER_PERSONAL_ACCESS_TOKEN = old;
+	});
+	const db: RawAccess = {
+		execute: (async (query: string, ...args: SQLInputValue[]) => sql.prepare(query).all(...args)) as RawAccess["execute"],
+		async transaction(callback) {
+			sql.exec("BEGIN");
+			try {
+				const value = await callback(db);
+				sql.exec("COMMIT");
+				return value;
+			} catch (error) {
+				sql.exec("ROLLBACK");
+				throw error;
+			}
+		},
+		close: async () => sql.close(),
+	};
+	const { config } = qoderSession;
+	assert.ok("db" in config && config.db && config.actions);
+	await config.db.onMigrate(db);
+	const prompt = config.actions.prompt;
+	const ctx = { db, vars: { running: false }, abortSignal: signal, broadcast() {} } as unknown as Parameters<typeof prompt>[0];
+	return { sql, send: () => prompt(ctx, "hello") };
+}
+
+test("release a new sandbox if saving its id fails", async (t) => {
+	const { sql, send } = await actorFixture(t);
+	sql.exec("CREATE TRIGGER fail BEFORE UPDATE ON session BEGIN SELECT RAISE(ABORT, 'save failed'); END");
+	t.mock.method(E2BSandbox, "create", async () => ({ sandboxId: "new" }));
+	const destroyed: string[] = [];
+	t.mock.method(E2BSandbox, "kill", async (id: string) => destroyed.push(id));
+	await assert.rejects(send(), /save failed/);
+	assert.deepEqual(destroyed, ["new"]);
+});
+
+test("roll back the resume id when the transcript insert fails and allow retry", async (t) => {
+	const { sql, send } = await actorFixture(t);
+	sql.exec("UPDATE session SET sandbox_id = 'existing', cli_session_id = 'old'");
+	sql.exec("CREATE TRIGGER fail BEFORE INSERT ON transcript BEGIN SELECT RAISE(ABORT, 'insert failed'); END");
+	t.mock.method(E2BSandbox, "connect", async () => ({
+		commands: {
+			async run(script: string, opts: { onStdout(data: string): void }) {
+				if (script !== INSTALL) {
+					assert.equal(script, command("hello", "old"));
+					opts.onStdout('{"type":"result","session_id":"next","result":"answer"}\n');
+				}
+				return { wait: async () => ok };
+			},
+		},
+	}));
+	await assert.rejects(send(), /insert failed/);
+	const currentId = () => sql.prepare("SELECT cli_session_id FROM session").get()?.cli_session_id;
+	assert.equal(currentId(), "old");
+	sql.exec("DROP TRIGGER fail");
+	assert.equal(await send(), "answer");
+	assert.equal(currentId(), "next");
+	assert.deepEqual(sql.prepare("SELECT text FROM transcript ORDER BY id").all().map((row) => row.text), ["hello", "answer"]);
 });
