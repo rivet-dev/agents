@@ -28,7 +28,7 @@ export type HostState =
 export type PiClosedReason = "sleeping" | "destroyed";
 
 export type HostEvent =
-	| { readonly kind: "open"; readonly resume: boolean }
+	| { readonly kind: "open" }
 	| { readonly kind: "opened"; readonly open: OpenHarness }
 	| { readonly kind: "openFailed"; readonly error: unknown }
 	| { readonly kind: "ended"; readonly open: OpenHarness }
@@ -38,11 +38,7 @@ export type HostEvent =
 /** Side effect to run after a transition. */
 export type HostAct =
 	| { readonly kind: "none" }
-	| {
-			readonly kind: "open";
-			readonly resume: boolean;
-			readonly after?: OpenHarness;
-	  }
+	| { readonly kind: "open"; readonly after?: OpenHarness }
 	| {
 			readonly kind: "close";
 			readonly open: OpenHarness;
@@ -72,7 +68,7 @@ export function step(
 	switch (event.kind) {
 		case "open":
 			if (state.kind === "idle" || state.kind === "failed") {
-				return { state: OPENING, act: { kind: "open", resume: event.resume } };
+				return { state: OPENING, act: { kind: "open" } };
 			}
 			break;
 		case "opened":
@@ -88,10 +84,7 @@ export function step(
 		case "ended":
 			// Only the active harness reopens; a draining or closed generation stops.
 			if (state.kind === "open" && state.open === event.open) {
-				return {
-					state: OPENING,
-					act: { kind: "open", resume: true, after: event.open },
-				};
+				return { state: OPENING, act: { kind: "open", after: event.open } };
 			}
 			return { state, act: NONE };
 		case "stop": {

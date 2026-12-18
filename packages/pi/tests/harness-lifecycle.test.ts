@@ -448,6 +448,66 @@ const parkedPromptSleep = pi({
 	},
 });
 
+const wakeSetup = pi({
+	...models,
+	registry: createRegistry(),
+	documents: [Poison],
+	// A short grace period, so a sleep stops the running tool.
+	options: { sleepGracePeriod: 1_000 },
+	onSleep: sleeps.record,
+	createVars: () => ({
+		setupFailed: false,
+		onWakeFinished: false,
+		stepStarted: Promise.withResolvers<void>(),
+	}),
+	// The app's setup before interrupted work resumes, such as marking tasks to abort.
+	onWake: async (c) => {
+		// A new actor has no conversation to set up yet.
+		if (!(await c.pi.conversation(ROOT_CONVERSATION_ID, BACKGROUND_CONTEXT)))
+			return;
+		try {
+			await c.pi.commit(async (tx) => {
+				(await tx.doc(Poison, ROOT_CONVERSATION_ID)).value = "setup";
+			}, BACKGROUND_CONTEXT);
+		} catch {
+			// The failure reopens Pi Durable. Work that resumes during onWake starts the
+			// step within the wait; work that stays paused never does, so the wait is bounded.
+			c.vars.setupFailed = true;
+			await Promise.race([c.vars.stepStarted.promise, delay(5_000)]);
+		}
+		c.vars.onWakeFinished = true;
+	},
+	tools: {
+		step: {
+			description:
+				"Runs until stopped, then reports whether onWake's setup failed and whether onWake finished",
+			parameters: obj({}),
+			replay: "safe",
+			async execute(c, _args, _api, context) {
+				c.vars.stepStarted.resolve();
+				if (!c.vars.setupFailed) await aborted(context.abortSignal);
+				context.abortSignal?.throwIfAborted();
+				return {
+					output: [
+						{
+							type: "text",
+							text: `setup failed: ${c.vars.setupFailed}, onWake finished: ${c.vars.onWakeFinished}`,
+						},
+					],
+				};
+			},
+		},
+	},
+	actions: {
+		failCommitsOfPoison: async (c) => {
+			await c.db.execute(FAIL_POISON);
+		},
+		nap: (c) => {
+			c.sleep();
+		},
+	},
+});
+
 const registry = setup({
 	use: {
 		partialOpen,
@@ -459,6 +519,7 @@ const registry = setup({
 		appClose,
 		reopenAfterClosed,
 		parkedPromptSleep,
+		wakeSetup,
 	},
 });
 
@@ -732,4 +793,34 @@ test("a prompt waiting on a sleeping run rejects when the actor sleeps, and the 
 		timeout: 20_000,
 		interval: 100,
 	});
+}, 60_000);
+
+test("interrupted work resumes only after onWake returns, also when a storage failure in onWake reopens Pi Durable", async (c) => {
+	const { client } = await setupTest(c, registry);
+	const key = ["wake-setup", randomUUID()];
+	const handle = client.wakeSetup.getOrCreate(key);
+	const root = await handle.harness.root();
+	const submission = await handle.conversation.submit(root.id, {
+		type: "input",
+		content: "run the step",
+	});
+	await handle.failCommitsOfPoison();
+	// The sleep cuts the run off.
+	await handle.nap();
+	await sleeps.waitFor(key, 1);
+
+	// Wakes the actor. Its onWake setup hits a storage failure, which reopens Pi Durable.
+	await handle.harness.inspect();
+	expect(await handle.submission.wait(submission.id)).toMatchObject({
+		status: "done",
+	});
+	const { messages } = await handle.conversation.context(root.id);
+	expect(
+		messages.filter((message) => message.role === "toolResult"),
+	).toMatchObject([
+		{
+			isError: false,
+			content: [{ text: "setup failed: true, onWake finished: true" }],
+		},
+	]);
 }, 60_000);
