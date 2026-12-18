@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { posix } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type {
@@ -59,13 +59,15 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 			method: body ? "POST" : "GET",
 			redirect: "error",
 			headers: {
-				"Content-Type": "application/json",
+				...(body && !(body instanceof FormData)
+					? { "Content-Type": "application/json" }
+					: {}),
 				"ROUTE-KEY": id,
 				"X-Cluster": options.cluster ?? "default",
 				...(options.apiKey ? { "X-API-Key": options.apiKey } : {}),
 				...options.headers,
 			},
-			body: body ? JSON.stringify(body) : undefined,
+			body: body instanceof FormData ? body : JSON.stringify(body),
 			signal: signal ?? AbortSignal.timeout(30000),
 		});
 		if (!response.ok) {
@@ -76,19 +78,30 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 				response.status !== 408
 			)
 				throw new StartRejected(message);
+			if (
+				response.status === 408 ||
+				response.status === 429 ||
+				response.status >= 500
+			)
+				throw new TransientGatewayError(message);
 			throw new Error(message);
 		}
 		const data = (await response.json()) as {
 			status: string;
 			error?: string;
+			message?: string;
 			result: T;
 		};
 		if (data.status !== "Success") {
 			if (
 				route === "start_async" &&
-				data.error === `Sandbox ${id} already exists`
+				(data.error === `Sandbox ${id} already exists` ||
+					data.message === "invalid parameter" ||
+					(data.result as { code?: number } | null)?.code === 4000)
 			)
-				throw new StartRejected(data.error);
+				throw new StartRejected(
+					data.error ?? data.message ?? "ROCK start rejected",
+				);
 			if (data.status === "Failed" && data.error === `Sandbox ${id} not found`)
 				throw new MissingSandbox();
 			throw new Error(
@@ -105,12 +118,20 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 			signal,
 		);
 		if (info?.sandbox_id !== id) throw new Error("ROCK sandbox ID mismatch");
-		if (info.state === "deleted") throw new MissingSandbox();
 		return info;
 	}
 	async function destroy(id: string, knownState?: string) {
 		try {
-			const state = knownState ?? (await status(id)).state;
+			let state = knownState ?? (await status(id)).state;
+			if (state === "archiving") {
+				// ROCK can only leave archiving via archive_done or archive_failed.
+				const signal = AbortSignal.timeout(30000);
+				while (state === "archiving") {
+					await delay(500, undefined, { signal });
+					state = (await status(id, signal)).state;
+				}
+			}
+			if (state === "deleted") return;
 			if (state !== "stopped" && state !== "archived")
 				await request("stop", id, { sandbox_id: id });
 			await request("delete", id, { sandbox_id: id });
@@ -118,21 +139,47 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 			if (!(error instanceof MissingSandbox)) throw error;
 		}
 	}
-	async function cleanupStart(id: string, state?: string) {
-		if (!state) {
-			// The request may have reached ROCK before the first metadata write.
-			// If the ID isn't visible yet, let destroy check once more after a delay.
-			try {
-				state = (await status(id)).state;
-			} catch (error) {
-				if (!(error instanceof MissingSandbox)) throw error;
-				await delay(500);
+	function failedPhase(info: Status) {
+		return Object.entries(info.status ?? {}).find(
+			([, phase]) => phase.status === "failed" || phase.status === "timeout",
+		);
+	}
+	async function cleanupStart(id: string, info?: Status) {
+		// ROCK can report pending even after assigning a host. Stopping during
+		// docker create can mark the allocation deleted before the container
+		// exists. Wait for startup to settle on a fresh, bounded deadline.
+		const signal = AbortSignal.timeout(30000);
+		let backoff = 0;
+		const settled = (status: Status) =>
+			(status.state ? status.state !== "pending" : status.is_alive) ||
+			failedPhase(status) !== undefined;
+		try {
+			while (!info || !settled(info)) {
+				if (backoff) await delay(backoff, undefined, { signal });
+				backoff = Math.min(backoff * 2 || 250, 2000);
+				try {
+					info = await status(id, signal);
+				} catch (error) {
+					if (
+						!(
+							error instanceof MissingSandbox ||
+							error instanceof TransientGatewayError ||
+							error instanceof TypeError
+						)
+					)
+						throw error;
+				}
 			}
+		} catch (error) {
+			// Best effort for a visible but stuck allocation. Surface its ID even
+			// when stop succeeds because submission may still be in flight.
+			if (info) await destroy(id, info.state ?? "pending");
+			throw error;
 		}
-		await destroy(id, state);
+		await destroy(id, info.state ?? "running");
 	}
 	function sandbox(id: string, signal?: AbortSignal): Sandbox {
-		return rockSandbox(cwd, async (script, args, commandSignal) => {
+		const run: Run = async (script, args, commandSignal) => {
 			const result = await request<CommandResult>(
 				"execute",
 				id,
@@ -152,6 +199,14 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 					`ROCK command failed: ${result?.stderr ?? "invalid result"}`,
 				);
 			return result.stdout;
+		};
+		return rockSandbox(cwd, run, async (path, bytes) => {
+			const form = new FormData();
+			form.set("sandbox_id", id);
+			form.set("target_path", path);
+			form.set("file", new Blob([bytes]), "data");
+			const result = await request<{ success: boolean }>("upload", id, form);
+			if (!result?.success) throw new Error("ROCK environment upload failed");
 		});
 	}
 	return {
@@ -162,7 +217,7 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 			// ROCK accepts caller-supplied IDs. Keep the ID even if the gateway
 			// drops the response after accepting the allocation.
 			const id = randomUUID().replaceAll("-", "");
-			let state: string | undefined;
+			let info: Status | undefined;
 			try {
 				const start = await request<{ sandbox_id: string }>(
 					"start_async",
@@ -176,16 +231,17 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 				);
 				if (start?.sandbox_id !== id)
 					throw new Error("ROCK sandbox ID mismatch");
-				state = "pending";
+				// We own this allocation even if every status lookup fails.
+				info = { sandbox_id: id, state: "pending", is_alive: false };
 				for (;;) {
-					const info = await status(id, signal);
-					state = info.state ?? state;
+					info = await status(id, signal);
 					if (info.is_alive && (!info.state || info.state === "running")) break;
-					for (const [name, phase] of Object.entries(info.status ?? {})) {
-						if (phase.status === "failed" || phase.status === "timeout")
-							throw new Error(
-								`ROCK startup failed at ${name}: ${phase.message ?? phase.status}`,
-							);
+					const failure = failedPhase(info);
+					if (failure) {
+						const [name, phase] = failure;
+						throw new Error(
+							`ROCK startup failed at ${name}: ${phase.message ?? phase.status}`,
+						);
 					}
 					if (info.state && !["pending", "running"].includes(info.state))
 						throw new Error(`ROCK startup failed: ${info.state}`);
@@ -196,7 +252,7 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 			} catch (error) {
 				if (error instanceof StartRejected) throw error;
 				try {
-					await cleanupStart(id, state);
+					await cleanupStart(id, info);
 				} catch (cleanup) {
 					throw new AggregateError(
 						[error, cleanup],
@@ -209,6 +265,7 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 		async connect(_, id) {
 			try {
 				const info = await status(id);
+				if (info.state === "deleted") return undefined;
 				if (!info.is_alive || (info.state && info.state !== "running"))
 					throw new Error(`ROCK sandbox is not running: ${info.state}`);
 				return sandbox(id);
@@ -223,6 +280,7 @@ export function rockProvider(options: RockProviderOptions): SandboxProvider {
 
 class MissingSandbox extends Error {}
 class StartRejected extends Error {}
+class TransientGatewayError extends Error {}
 
 // Reserve the directory before dispatching the command. A lost launch response
 // can then be cleaned up by ID, and a late launch cannot recreate the directory.
@@ -235,56 +293,94 @@ const prepareProcess = `${processRoot}
 root.mkdir(mode=0o700)
 for name in ("lock", "out", "err"):
     (root/name).touch()
+print(json.dumps(str(root)))
 `;
 
 // Only the supervisor owns the child PID. It stays outside the command's
 // process group so even a group signal leaves someone to reap the shell.
 // Cleanup waits on the lock until the supervisor has stopped the child.
 const superviseProcess = `${processRoot}
-import fcntl, os, signal, subprocess, time
-with (root/"lock").open() as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX)
+import os, signal, subprocess, time
+with os.fdopen(int(sys.argv[5])) as lock:
     if not root.exists() or (root/"cancel").exists():
         sys.exit()
     try:
-        timeout = float(sys.argv[5]) / 1000
+        timeout = float(sys.argv[4]) / 1000
+        env = {}
+        if sys.argv[6] == "upload":
+            pad, data = (root/"pad").read_bytes(), (root/"env").read_bytes()
+            (root/"env").unlink()
+            (root/"pad").unlink()
+            if len(pad) != len(data): raise ValueError("incomplete environment")
+            env = json.loads(bytes(a ^ b for a, b in zip(pad, data)))
         deadline = time.monotonic() + timeout
-        with (root/"out").open("wb") as out, (root/"err").open("wb") as err:
-            child = subprocess.Popen(["/bin/sh", "-c", sys.argv[2]], cwd=sys.argv[3],
-                env={**os.environ, **json.loads(sys.argv[4])}, start_new_session=True,
-                stdin=subprocess.DEVNULL, stdout=out, stderr=err)
-        timed_out = False
-        while child.poll() is None:
-            remaining = deadline - time.monotonic()
-            timed_out = timeout > 0 and remaining <= 0
-            if timed_out or (root/"cancel").exists():
-                try: os.killpg(child.pid, signal.SIGKILL)
-                except ProcessLookupError: pass
-                child.wait()
-                break
-            time.sleep(min(0.02, remaining) if timeout > 0 else 0.02)
-        result = {"code": child.returncode, "timedOut": timed_out}
+        # The guard leads the command group. Only the supervisor owns the
+        # write end, so an unexpected exit kills the group without a PID file.
+        guard = subprocess.Popen([sys.executable, "-c",
+            "import os, signal; os.read(0, 1) or os.killpg(0, signal.SIGKILL)"],
+            preexec_fn=os.setpgrp, stdin=subprocess.PIPE, pass_fds=(lock.fileno(),))
+        try:
+            with (root/"out").open("wb") as out, (root/"err").open("wb") as err:
+                child = subprocess.Popen(["/bin/sh", "-c", sys.argv[2]], cwd=sys.argv[3],
+                    env={**os.environ, **env}, preexec_fn=lambda: os.setpgid(0, guard.pid),
+                    stdin=subprocess.DEVNULL, stdout=out, stderr=err)
+            timed_out = False
+            while child.poll() is None:
+                remaining = deadline - time.monotonic()
+                timed_out = timeout > 0 and remaining <= 0
+                if timed_out or (root/"cancel").exists():
+                    try: os.killpg(guard.pid, signal.SIGKILL)
+                    except ProcessLookupError: pass
+                    child.wait()
+                    break
+                time.sleep(min(0.02, remaining) if timeout > 0 else 0.02)
+            result = {"code": child.returncode, "timedOut": timed_out}
+        finally:
+            guard.communicate(b"1")
     except Exception as error:
         result = {"error": str(error)}
     (root/"status.tmp").write_text(json.dumps(result))
     (root/"status.tmp").replace(root/"status")
 `;
-const startProcess = `
-import subprocess, sys
-subprocess.Popen([sys.executable, "-c", *sys.argv[1:]], start_new_session=True,
-    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+// Acquire the lock before acknowledging launch. The inherited descriptor
+// keeps it continuously held through supervisor startup and status publication.
+const startProcess = `${processRoot}
+import fcntl, subprocess
+with (root/"lock").open() as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if not root.exists() or (root/"cancel").exists():
+        sys.exit()
+    subprocess.Popen([sys.executable, "-c", sys.argv[2], sys.argv[1], *sys.argv[3:6], str(lock.fileno()), sys.argv[6]],
+        pass_fds=(lock.fileno(),), start_new_session=True,
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 `;
 const pollProcess = `${processRoot}
-import base64
+import base64, codecs, fcntl
 status = root/"status"
-result = json.loads(status.read_text()) if status.exists() else None
+result = None
+with (root/"lock").open() as lock:
+    try:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        pass
+    else:
+        # The supervisor has exited. Read status after taking the lock so
+        # a concurrent rename cannot be mistaken for a crash.
+        result = json.loads(status.read_text()) if status.exists() else {
+            "error": "supervisor exited without reporting status"}
 def read(name, offset):
     with (root/name).open("rb") as f:
         f.seek(int(offset))
-        return f.read(65536)
-out, err = read("out", sys.argv[2]), read("err", sys.argv[3])
-print(json.dumps([base64.b64encode(out).decode(), base64.b64encode(err).decode(),
-    result, max(len(out), len(err)) == 65536]))
+        data = f.read(65536)
+    more = len(data) == 65536
+    # The callback merges both streams. Leave incomplete UTF-8 sequences
+    # for the next read from the same stream without changing the raw bytes.
+    if more or result is None:
+        data = data[:codecs.utf_8_decode(data, "replace", False)[1]]
+    return base64.b64encode(data).decode(), more
+out, more_out = read("out", sys.argv[2])
+err, more_err = read("err", sys.argv[3])
+print(json.dumps([out, err, result, more_out or more_err]))
 `;
 const cleanupProcess = `${processRoot}
 import fcntl, shutil
@@ -300,6 +396,7 @@ type Run = (
 	args: string[],
 	signal?: AbortSignal,
 ) => Promise<string>;
+type Upload = (path: string, bytes: Uint8Array<ArrayBuffer>) => Promise<void>;
 type ProcessStatus = { code: number; timedOut: boolean } | { error: string };
 type OutputPage = [
 	stdout: string,
@@ -310,6 +407,7 @@ type OutputPage = [
 
 async function exec(
 	run: Run,
+	upload: Upload,
 	command: string,
 	options: SandboxExecOptions,
 ): Promise<SandboxExecResult> {
@@ -333,18 +431,36 @@ async function exec(
 	const signal = options.signal
 		? AbortSignal.any([options.signal, timeout.signal])
 		: timeout.signal;
+	const env =
+		options.env && Object.keys(options.env).length ? options.env : undefined;
+	async function prepare() {
+		const path = await run(prepareProcess, [id]);
+		signal.throwIfAborted();
+		if (!env) return;
+		// ROCK logs JSON requests, including env. A lost multipart request can
+		// finish after cleanup and recreate its target. Send two random shares
+		// sequentially so a late file alone never contains usable credentials.
+		const root = JSON.parse(path);
+		const bytes = new TextEncoder().encode(JSON.stringify(env));
+		const pad = randomBytes(bytes.length);
+		for (let i = 0; i < bytes.length; i++) bytes[i] ^= pad[i];
+		await upload(`${root}/pad`, pad);
+		signal.throwIfAborted();
+		await upload(`${root}/env`, bytes);
+	}
+	const prepared = prepare();
 	async function execute() {
-		await run(prepareProcess, [id], signal);
+		await prepared;
 		signal.throwIfAborted();
 		await run(
 			startProcess,
 			[
-				superviseProcess,
 				id,
+				superviseProcess,
 				command,
 				options.cwd,
-				JSON.stringify(options.env ?? {}),
 				String(limit > 0 ? Math.max(1, deadline - Date.now()) : 0),
+				env ? "upload" : "empty",
 			],
 			signal,
 		);
@@ -394,12 +510,15 @@ async function exec(
 	} finally {
 		signal.onabort = null;
 		clearTimeout(timer);
+		// Preparation can create directories. Let its bounded request settle
+		// before removing them, even if launch was canceled.
+		await prepared.catch(() => {});
 		// Never reuse an aborted signal for the cleanup request.
 		await run(cleanupProcess, [id]);
 	}
 }
 
-function rockSandbox(cwd: string, run: Run): Sandbox {
+function rockSandbox(cwd: string, run: Run, upload: Upload): Sandbox {
 	const file = (script: string, path: string, ...args: string[]) =>
 		run(
 			"import sys,os,json,base64\nfrom pathlib import Path\np=Path(sys.argv[1])\n" +
@@ -444,6 +563,6 @@ function rockSandbox(cwd: string, run: Run): Sandbox {
 		async readdir(path) {
 			return JSON.parse(await file("print(json.dumps(os.listdir(p)))", path));
 		},
-		exec: (command, options) => exec(run, command, options),
+		exec: (command, options) => exec(run, upload, command, options),
 	};
 }
