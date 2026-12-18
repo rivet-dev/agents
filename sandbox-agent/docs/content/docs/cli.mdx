@@ -82,6 +82,8 @@ sandbox-agent install-agent [<AGENT>] [OPTIONS]
 | `--agent-version <VERSION>` | Override agent package version (conflicts with `--all`) |
 | `--agent-process-version <VERSION>` | Override agent process version (conflicts with `--all`) |
 
+Qoder uses one npm package for both the CLI and the agent process. Either version flag selects that package. If you pass both, `--agent-process-version` takes precedence. Use `--reinstall` to replace an existing installation.
+
 Examples:
 
 ```bash

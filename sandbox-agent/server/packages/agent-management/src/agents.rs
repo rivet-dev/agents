@@ -357,8 +357,12 @@ impl AgentManager {
     pub fn install(
         &self,
         agent: AgentId,
-        options: InstallOptions,
+        mut options: InstallOptions,
     ) -> Result<InstallResult, AgentError> {
+        // Qoder's CLI and agent process come from the same npm package.
+        if agent == AgentId::Qoder && options.agent_process_version.is_none() {
+            options.agent_process_version = options.version.clone();
+        }
         let install_started = Instant::now();
         tracing::info!(
             agent = agent.as_str(),
@@ -663,13 +667,34 @@ impl AgentManager {
     ) -> Result<InstalledArtifact, AgentError> {
         let started = Instant::now();
         let root = self.agent_process_storage_dir(agent);
-        if root.exists() {
-            fs::remove_dir_all(&root)?;
-        }
-        fs::create_dir_all(&root)?;
-
         let npm_install_started = Instant::now();
-        install_npm_package(&root, package, agent)?;
+        if agent == AgentId::Qoder {
+            // The managed CLI is also used directly. Keep it available while npm runs.
+            let staging = tempfile::tempdir_in(self.install_dir.join("agent_processes"))?;
+            let next = staging.path().join("next");
+            fs::create_dir(&next)?;
+            install_npm_package(&next, package, agent)?;
+            verify_command(
+                &npm_bin_path(&next, agent.binary_name()),
+                &["--acp", "--help"],
+            )?;
+            let previous = staging.path().join("previous");
+            if root.exists() {
+                fs::rename(&root, &previous)?;
+            }
+            if let Err(error) = fs::rename(&next, &root) {
+                if previous.exists() {
+                    fs::rename(&previous, &root)?;
+                }
+                return Err(error.into());
+            }
+        } else {
+            if root.exists() {
+                fs::remove_dir_all(&root)?;
+            }
+            fs::create_dir_all(&root)?;
+            install_npm_package(&root, package, agent)?;
+        }
         let npm_install_ms = elapsed_ms(npm_install_started);
 
         let bin_name = agent.agent_process_binary_hint().ok_or_else(|| {
@@ -1781,6 +1806,81 @@ if [ "$1" = "--version" ]; then echo "1.2.1"; else printf '%s' "$*"; fi
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn qoder_passes_version_overrides_to_npm() {
+        let _lock = env_lock().lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let manager = AgentManager::with_platform(temp.path(), Platform::LinuxX64);
+        write_fake_npm(&temp.path().join("npm"));
+        let paths =
+            std::env::join_paths([temp.path(), Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
+        let _path = EnvVarGuard::set("PATH", &paths);
+        for (process_version, expected) in [(None, "2.0.0"), (Some("3.0.0"), "3.0.0")] {
+            let result = manager
+                .install(
+                    AgentId::Qoder,
+                    InstallOptions {
+                        reinstall: true,
+                        version: Some("2.0.0".into()),
+                        agent_process_version: process_version.map(String::from),
+                    },
+                )
+                .unwrap();
+            let package = fs::read_to_string(
+                manager
+                    .agent_process_storage_dir(AgentId::Qoder)
+                    .join("npm-package"),
+            )
+            .unwrap();
+            assert_eq!(package, format!("@qoder-ai/qodercli@{expected}"));
+            assert_eq!(result.artifacts[0].version.as_deref(), Some(expected));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn qoder_failed_reinstall_preserves_the_working_cli_and_launcher() {
+        let _lock = env_lock().lock().unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let manager = AgentManager::with_platform(temp.path(), Platform::LinuxX64);
+        let npm = temp.path().join("npm");
+        write_fake_npm(&npm);
+        let paths =
+            std::env::join_paths([temp.path(), Path::new("/bin"), Path::new("/usr/bin")]).unwrap();
+        let _path = EnvVarGuard::set("PATH", &paths);
+        let agent = AgentId::Qoder;
+        manager.install(agent, InstallOptions::default()).unwrap();
+        let cli = manager.resolve_binary(agent).unwrap();
+        write_exec(&cli, "#!/bin/sh\nprintf '%s' \"$*\"\n");
+        write_exec(&npm, "#!/bin/sh\nexit 1\n");
+        assert!(manager
+            .install(
+                agent,
+                InstallOptions {
+                    reinstall: true,
+                    ..Default::default()
+                }
+            )
+            .is_err());
+        assert!(
+            manager
+                .install(agent, InstallOptions::default())
+                .unwrap()
+                .already_installed
+        );
+        assert_eq!(manager.resolve_binary(agent).unwrap(), cli);
+        let launch = manager.resolve_agent_process(agent).unwrap();
+        assert_eq!(
+            Command::new(launch.program)
+                .args(launch.args)
+                .output()
+                .unwrap()
+                .stdout,
+            b"--acp"
+        );
+    }
+
     fn write_fake_npm(path: &Path) {
         write_exec(
             path,
@@ -1797,12 +1897,14 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     *)
+      package="$1"
       shift
       ;;
   esac
 done
 [ -n "$prefix" ] || exit 1
 mkdir -p "$prefix/node_modules/.bin"
+printf '%s' "$package" > "$prefix/npm-package"
 for bin in claude-code-acp codex-acp amp-acp pi-acp cursor-agent-acp qodercli; do
   echo '#!/usr/bin/env sh' > "$prefix/node_modules/.bin/$bin"
   echo 'exit 0' >> "$prefix/node_modules/.bin/$bin"
