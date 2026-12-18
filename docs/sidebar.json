@@ -105,6 +105,10 @@
 				{
 					"title": "Amp",
 					"href": "/guides/run-amp"
+				},
+				{
+					"title": "Qoder CLI",
+					"href": "/guides/run-qoder"
 				}
 			]
 		}

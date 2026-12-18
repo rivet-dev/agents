@@ -5,6 +5,7 @@
  * Usage:
  *   npx tsx dump.ts                      # Dump all agents
  *   npx tsx dump.ts --agent claude       # Dump only Claude
+ *   npx tsx dump.ts --agent qoder --qoder-path /path/to/qodercli
  *   npx tsx dump.ts --agent opencode --opencode-url http://127.0.0.1:4096
  *
  * Sources:
@@ -18,6 +19,7 @@
  *             ACP session/new configOptions response).
  *   OpenCode — OpenCode HTTP server (GET {base_url}/config/providers, fallback /provider).
  *             Model IDs formatted as {provider_id}/{model_id}. Modes hardcoded.
+ *   Qoder   — `qodercli --list-models` for the signed-in account.
  *   Cursor  — `cursor-agent models` CLI command. Parses the text output.
  *
  * Derivation of hardcoded values:
@@ -29,14 +31,16 @@
  *   3. Test session/set_config_option with candidate config IDs and values.
  *   See /tmp/probe-agents.sh or /tmp/probe-agents.ts for example probe scripts.
  *
- * Output goes to resources/ alongside this script. These JSON files are committed
- * to the repo and included in the sandbox-agent binary at compile time via include_str!.
+ * Output goes to resources/ alongside this script. Qoder lists can include private
+ * custom models. Keep that snapshot local and discover session options at runtime.
  */
 
-import { execSync, spawn } from "node:child_process";
+import { execSync, spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
+import { stripVTControlCharacters } from "node:util";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -73,6 +77,7 @@ const agentFilter: string[] = [];
 let opencodeUrl: string | undefined;
 let codexPath: string | undefined;
 let cursorPath: string | undefined;
+let qoderPath: string | undefined;
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--agent" && args[i + 1]) {
@@ -81,13 +86,15 @@ for (let i = 0; i < args.length; i++) {
     opencodeUrl = args[++i];
   } else if (args[i] === "--codex-path" && args[i + 1]) {
     codexPath = args[++i];
+  } else if (args[i] === "--qoder-path" && args[i + 1]) {
+    qoderPath = args[++i];
   } else if (args[i] === "--cursor-path" && args[i + 1]) {
     cursorPath = args[++i];
   }
 }
 
 const RESOURCES_DIR = path.join(__dirname, "resources");
-const agents = agentFilter.length ? agentFilter : ["claude", "codex", "opencode", "cursor"];
+const agents = agentFilter.length ? agentFilter : ["claude", "codex", "opencode", "cursor", "qoder"];
 
 async function main() {
   fs.mkdirSync(RESOURCES_DIR, { recursive: true });
@@ -104,6 +111,9 @@ async function main() {
         case "opencode":
           await dumpOpencode();
           break;
+        case "qoder":
+          dumpQoder();
+          break;
         case "cursor":
           await dumpCursor();
           break;
@@ -112,6 +122,7 @@ async function main() {
       }
     } catch (err) {
       console.error(`  Error for ${agent}: ${err}`);
+      if (agent === "qoder" && agentFilter.includes(agent)) process.exitCode = 1;
     }
   }
 }
@@ -497,6 +508,43 @@ async function dumpCursor() {
     defaultModel: defaultModel ?? models[0]?.id ?? "auto",
     models,
   });
+}
+
+// ─── Qoder ────────────────────────────────────────────────────────────────────
+
+function dumpQoder() {
+  const dataDir =
+    process.platform === "darwin"
+      ? path.join(os.homedir(), "Library", "Application Support")
+      : process.env.XDG_DATA_HOME || path.join(os.homedir(), ".local", "share");
+  const managed = path.join(dataDir, "sandbox-agent", "bin", "agent_processes", "qoder", "node_modules", ".bin", "qodercli");
+  const binary = qoderPath ?? (fs.existsSync(managed) ? managed : "qodercli");
+  const result = spawnSync(binary, ["--list-models"], { encoding: "utf8", timeout: 30_000 });
+  if (result.error) throw new Error(`Cannot run qodercli (set --qoder-path): ${result.error.message}`);
+  if (result.status !== 0) throw new Error("qodercli --list-models failed. Sign in or set QODER_PERSONAL_ACCESS_TOKEN.");
+
+  // Qoder CLI 1.2.1 prints one MODEL column. Built-ins use their name and
+  // custom entries append the key in parentheses. Long keys are truncated.
+  const lines = stripVTControlCharacters(result.stdout)
+    .split(/\r?\n/)
+    .map((line) => line.trim());
+  const header = lines.indexOf("MODEL");
+  if (header < 0) throw new Error("Missing MODEL header in qodercli output");
+  const models = new Map<string, ModelEntry>();
+  for (const line of lines.slice(header + 1)) {
+    if (!line) continue;
+    const custom = /^(.+?) \(([^()]+)\)$/.exec(line);
+    const id = custom?.[2] ?? line;
+    if (id.endsWith("…")) {
+      console.warn("  Skipping a model with a truncated key.");
+      continue;
+    }
+    models.set(id, { id, name: custom?.[1] ?? line });
+  }
+  const entries = [...models.values()];
+  if (!entries.length) throw new Error("qodercli returned no usable models");
+  const preferred = entries.find((entry) => entry.id.toLowerCase() === "auto") ?? entries[0];
+  writeList("qoder", { defaultModel: preferred.id, models: entries });
 }
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────

@@ -47,7 +47,18 @@ for method, result in [("initialize", {"protocolVersion": 1}), ("session/new", {
     print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
 "#).unwrap();
     fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    let cli = manager
+        .agent_process_storage_dir(AgentId::Qoder)
+        .join("node_modules/.bin/qodercli");
+    fs::create_dir_all(cli.parent().unwrap()).unwrap();
+    fs::write(&cli, "#!/bin/sh\n[ \"$*\" = --version ] && echo 1.2.1\n").unwrap();
+    fs::set_permissions(&cli, fs::Permissions::from_mode(0o755)).unwrap();
     let app = build_router(AppState::new(AuthConfig::disabled(), manager));
+
+    // Clients that run native commands need the CLI path, not the ACP launcher.
+    let info = request(&app, "/v1/agents/qoder?config=true", None).await;
+    assert_eq!(info["path"], cli.to_str().unwrap());
+    assert_eq!(info["version"], "1.2.1");
 
     fs::create_dir_all(config.join(".auth")).unwrap();
     fs::write(config.join(".auth/machine_id"), "device").unwrap();

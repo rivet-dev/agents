@@ -28,3 +28,5 @@ const session = await client.createSession({ agent: "qoder" });
 
 Model and mode choices depend on the installed CLI and your account. In OpenCode clients, select provider `qoder` and model `default` to use the CLI’s configured model.
 The launcher keeps Qoder's default permission checks enabled.
+
+To run Qoder directly, follow the [native Qoder CLI guide](/guides/run-qoder). For a managed installation, `GET /v1/agents/qoder?config=true` returns the CLI executable in `path`. Run that executable with `--list-models` to see the models available to your account.

@@ -307,15 +307,19 @@ impl AgentManager {
             .join(agent.as_str())
     }
 
-    /// The managed launcher always adds --acp, so interactive login needs the CLI itself.
-    pub fn qoder_login_command(&self) -> String {
+    // The managed launcher adds --acp. Native commands need the underlying npm binary.
+    fn managed_qoder_cli(&self) -> Option<PathBuf> {
         let cli = npm_bin_path(
             &self.agent_process_storage_dir(AgentId::Qoder),
             AgentId::Qoder.binary_name(),
         );
-        if !self.agent_process_path(AgentId::Qoder).is_file() || !cli.is_file() {
+        (self.agent_process_path(AgentId::Qoder).is_file() && cli.is_file()).then_some(cli)
+    }
+
+    pub fn qoder_login_command(&self) -> String {
+        let Some(cli) = self.managed_qoder_cli() else {
             return "qodercli login".into();
-        }
+        };
         if cfg!(windows) {
             format!(r#""{}" login"#, cli.display())
         } else {
@@ -429,6 +433,11 @@ impl AgentManager {
     pub fn resolve_binary(&self, agent: AgentId) -> Result<PathBuf, AgentError> {
         if agent == AgentId::Mock {
             return Ok(self.binary_path(agent));
+        }
+        if agent == AgentId::Qoder {
+            if let Some(cli) = self.managed_qoder_cli() {
+                return Ok(cli);
+            }
         }
         let path = self.binary_path(agent);
         if path.exists() {
@@ -1693,9 +1702,11 @@ mod tests {
         let _path = EnvVarGuard::set("PATH", temp.path().as_os_str());
         write_exec(&temp.path().join("qoder"), "#!/bin/sh\nexit 1\n");
         assert!(manager.resolve_agent_process(AgentId::Qoder).is_err());
+        assert!(manager.resolve_binary(AgentId::Qoder).is_err());
         let cli = temp.path().join("qodercli");
         write_exec(&cli, "#!/bin/sh\nprintf '%s' \"$*\"\n");
         let spec = manager.resolve_agent_process(AgentId::Qoder).unwrap();
+        assert_eq!(manager.resolve_binary(AgentId::Qoder).unwrap(), cli);
         assert_eq!(spec.program, cli);
         assert_eq!(spec.args, ["--acp"]);
         assert!(
@@ -1731,7 +1742,26 @@ mod tests {
             &manager.agent_process_storage_dir(AgentId::Qoder),
             "qodercli",
         );
-        write_exec(&cli, "#!/bin/sh\nprintf '%s' \"$*\"\n");
+        write_exec(
+            &cli,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then echo "1.2.1"; else printf '%s' "$*"; fi
+"#,
+        );
+        let native = manager.resolve_binary(AgentId::Qoder).unwrap();
+        assert_eq!(native, cli);
+        assert_eq!(
+            manager.version(AgentId::Qoder).unwrap().as_deref(),
+            Some("1.2.1")
+        );
+        assert_eq!(
+            Command::new(native)
+                .args(["-p", "--output-format", "stream-json", "--", "hello"])
+                .output()
+                .unwrap()
+                .stdout,
+            b"-p --output-format stream-json -- hello"
+        );
         assert_eq!(
             Command::new(spec.program).output().unwrap().stdout,
             b"--acp"
