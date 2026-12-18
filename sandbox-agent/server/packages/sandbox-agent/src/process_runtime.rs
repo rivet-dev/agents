@@ -164,7 +164,7 @@ struct ManagedProcess {
 #[derive(Debug)]
 struct ManagedRuntime {
     pid: Option<u32>,
-    stdin: Option<ProcessStdin>,
+    stdin: Option<Arc<Mutex<ProcessStdin>>>,
     #[cfg(unix)]
     pty_resize_fd: Option<std::fs::File>,
 }
@@ -651,7 +651,7 @@ impl ProcessRuntime {
         Ok(SpawnedPipeProcess {
             runtime: ManagedRuntime {
                 pid: child.id(),
-                stdin: stdin.map(ProcessStdin::Pipe),
+                stdin: stdin.map(|pipe| Arc::new(Mutex::new(ProcessStdin::Pipe(pipe)))),
                 #[cfg(unix)]
                 pty_resize_fd: None,
             },
@@ -720,7 +720,7 @@ impl ProcessRuntime {
         Ok(SpawnedTtyProcess {
             runtime: ManagedRuntime {
                 pid,
-                stdin: Some(ProcessStdin::Pty(writer_file)),
+                stdin: Some(Arc::new(Mutex::new(ProcessStdin::Pty(writer_file)))),
                 pty_resize_fd: Some(resize_file),
             },
             child,
@@ -832,15 +832,14 @@ impl ManagedProcess {
             });
         }
 
-        let mut runtime = self.runtime.lock().await;
-        let stdin = runtime
-            .stdin
-            .as_mut()
-            .ok_or_else(|| SandboxError::Conflict {
-                message: "process does not accept stdin".to_string(),
-            })?;
+        // Serialize writes per child without blocking signals or inspection on a full pipe.
+        // A replacement child gets its own writer, so queued input stays with the old one.
+        let stdin = self.runtime.lock().await.stdin.clone();
+        let stdin = stdin.ok_or_else(|| SandboxError::Conflict {
+            message: "process does not accept stdin".to_string(),
+        })?;
 
-        match stdin {
+        match &mut *stdin.lock().await {
             ProcessStdin::Pipe(pipe) => {
                 pipe.write_all(data)
                     .await
@@ -1179,6 +1178,42 @@ pub fn decode_input_bytes(data: &str, encoding: &str) -> Result<Vec<u8>, Sandbox
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn blocked_stdin_does_not_prevent_inspection_or_kill() {
+        use tokio::time::{timeout, Duration};
+
+        let runtime = ProcessRuntime::new();
+        let info = runtime
+            .start_process(ProcessStartSpec {
+                command: "/bin/sleep".into(),
+                args: vec!["5".into()],
+                cwd: None,
+                env: HashMap::new(),
+                tty: false,
+                interactive: true,
+                owner: ProcessOwner::User,
+                restart_policy: None,
+            })
+            .await
+            .unwrap();
+        // Keep the pending write alive while exercising the same cleanup path as the SDK.
+        let data = vec![0; 2 * 1024 * 1024];
+        let write = runtime.write_input(&info.id, &data);
+        tokio::pin!(write);
+        assert!(timeout(Duration::from_millis(50), &mut write)
+            .await
+            .is_err());
+        timeout(Duration::from_secs(2), async {
+            assert_eq!(runtime.snapshot(&info.id).await.unwrap().pid, info.pid);
+            let killed = runtime.kill_process(&info.id, None).await.unwrap();
+            assert_eq!(killed.status, ProcessStatus::Exited);
+            assert!(write.await.is_err());
+            runtime.delete_process(&info.id).await.unwrap();
+        })
+        .await
+        .expect("blocked stdin delayed process cleanup");
+    }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn concurrent_output_has_the_same_contiguous_order_in_replay_and_live_logs() {
