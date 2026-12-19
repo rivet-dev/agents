@@ -115,6 +115,7 @@ for (const entry of [
 	"e2b.js",
 	"daytona.js",
 	"freestyle.js",
+	"pcplace.js",
 ]) {
 	if (!adapterFiles.includes(entry))
 		throw new Error(`packed sandbox adapter is missing dist/${entry}`);
@@ -127,6 +128,9 @@ const script = [
 	'if (durable.piDurable !== pi.pi) throw new Error("@rivet-dev/pi/durable does not export piDurable() as pi()");',
 	'const adapter = await import("@rivet-dev/sandbox-adapter");',
 	'if (typeof adapter.runRemoteProcess !== "function") throw new Error("@rivet-dev/sandbox-adapter does not export runRemoteProcess()");',
+	// The pcplace entrypoint needs no SDK, so it is imported too.
+	'const pcplace = await import("@rivet-dev/sandbox-adapter/pcplace");',
+	'if (typeof pcplace.pcplaceProvider !== "function") throw new Error("@rivet-dev/sandbox-adapter/pcplace does not export pcplaceProvider()");',
 ].join("\n");
 await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
 	cwd: fixture,

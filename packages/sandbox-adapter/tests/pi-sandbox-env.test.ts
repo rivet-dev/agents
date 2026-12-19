@@ -10,6 +10,7 @@ import type {
 	SandboxActorContext,
 	SandboxExecResult,
 } from "../src/index.js";
+import { pcplaceProvider } from "../src/pcplace.js";
 import { sandboxEnv } from "../src/pi/index.js";
 
 const MODIFIED_MS = Date.UTC(2020, 0, 2, 3, 4, 5);
@@ -65,6 +66,20 @@ const targets = [
 		skip: spawnSync("docker", ["info"], { stdio: "ignore" }).status !== 0,
 		start: async () => {
 			const provider = dockerProvider({ image: "alpine:3.22" });
+			const id = await provider.create(context);
+			const sandbox = await provider.connect(context, id);
+			if (!sandbox) throw new Error("new sandbox did not connect");
+			return {
+				sandbox,
+				stop: async () => provider.destroy?.(context, id),
+			};
+		},
+	},
+	{
+		name: "a PC Place PC",
+		skip: !process.env.PCPLACE_API_KEY,
+		start: async () => {
+			const provider = pcplaceProvider({ create: { size: "1gb" } });
 			const id = await provider.create(context);
 			const sandbox = await provider.connect(context, id);
 			if (!sandbox) throw new Error("new sandbox did not connect");

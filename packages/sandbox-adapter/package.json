@@ -16,6 +16,7 @@
 		"daytona",
 		"freestyle",
 		"docker",
+		"pcplace",
 		"agent",
 		"ai",
 		"rivet",
@@ -53,6 +54,10 @@
 		"./freestyle": {
 			"types": "./dist/freestyle.d.ts",
 			"default": "./dist/freestyle.js"
+		},
+		"./pcplace": {
+			"types": "./dist/pcplace.d.ts",
+			"default": "./dist/pcplace.js"
 		},
 		"./pi": {
 			"types": "./dist/pi/index.d.ts",
