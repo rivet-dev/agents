@@ -17,6 +17,7 @@ import { vercel } from "../src/providers/vercel.ts";
 import { modal } from "../src/providers/modal.ts";
 import { computesdk } from "../src/providers/computesdk.ts";
 import { sprites } from "../src/providers/sprites.ts";
+import { pcplace } from "../src/providers/pcplace.ts";
 import { prepareMockAgentDataHome } from "./helpers/mock-agent.ts";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -299,6 +300,27 @@ function buildProviders(): ProviderEntry[] {
           env: collectApiKeys(),
           installAgents: ["claude"],
           serviceStartDuration: "10m",
+        });
+      },
+    });
+  }
+
+  // --- pcplace ---
+  {
+    entries.push({
+      name: "pcplace",
+      skipReasons: missingEnvVars("PCPLACE_API_KEY"),
+      agent: "claude",
+      startTimeoutMs: 600_000,
+      canVerifyDestroyedSandbox: false,
+      sessionSkipReasons: missingEnvVars("ANTHROPIC_API_KEY"),
+      sessionCwd: "/home/pc",
+      sessionTestsEnabled: true,
+      createProvider() {
+        return pcplace({
+          create: { size: "2gb" },
+          env: collectApiKeys(),
+          installAgents: ["claude"],
         });
       },
     });

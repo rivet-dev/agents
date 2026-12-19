@@ -13,6 +13,7 @@ export default defineConfig({
     "src/providers/modal.ts",
     "src/providers/computesdk.ts",
     "src/providers/sprites.ts",
+    "src/providers/pcplace.ts",
   ],
   format: ["esm"],
   dts: true,
