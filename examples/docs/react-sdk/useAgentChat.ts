@@ -2,7 +2,7 @@ import { applyImmutable, type Op } from "@earendil-works/chord/delta";
 import { contentText } from "@earendil-works/pi-ai";
 import type { ConversationId, ConversationView, EntryRecord, LiveState } from "@earendil-works/pi-durable";
 import type { PiViewFrame } from "@rivet-dev/pi";
-import { createRivetKit } from "@rivetkit/react";
+import { createRivetKit } from "@rivet-dev/react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { registry } from "../pi/server";
 
