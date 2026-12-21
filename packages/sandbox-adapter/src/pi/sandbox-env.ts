@@ -166,6 +166,7 @@ export function sandboxEnv(
 		appendFile: async (path) => notSupported("appendFile", path),
 		truncateFile: async (path) => notSupported("truncateFile", path),
 		flushFile: async (path) => notSupported("flushFile", path),
+		flushDir: async (path) => notSupported("flushDir", path),
 		renameFile: async (path) => notSupported("renameFile", path),
 		listDir: async (path) => notSupported("listDir", path),
 		openDirReader: async (path) => notSupported("openDirReader", path),

@@ -13,6 +13,7 @@ import { setup } from "rivetkit";
 import { setupTest } from "rivetkit/test";
 import { beforeAll, describe, expect, test } from "vitest";
 import { pi } from "../src/index.js";
+import { killWithEngine } from "./helpers/kill-with-engine.js";
 import { createMockModel, toolCall } from "./helpers/mock-model.js";
 
 type Seeded = {
@@ -78,7 +79,7 @@ async function seedOnPublishedThenCrash(): Promise<Record<string, Seeded>> {
 			);
 		});
 	} finally {
-		if (seed.pid !== undefined) process.kill(-seed.pid, "SIGKILL");
+		if (seed.pid !== undefined) await killWithEngine(seed.pid);
 	}
 }
 

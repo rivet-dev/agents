@@ -39,7 +39,7 @@ const Poison = defineDoc<{ value: string }>({
 });
 
 const FAIL_POISON = `CREATE TRIGGER IF NOT EXISTS test_fail_poison BEFORE INSERT ON pi_documents
-	WHEN NEW.kind = '"app.poison"' BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END`;
+	WHEN NEW.kind = 'app.poison' BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END`;
 
 const mock = createMockModel();
 mock.reply("say hello", fauxAssistantMessage("Hi there!"));
