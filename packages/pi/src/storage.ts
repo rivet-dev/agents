@@ -4,13 +4,28 @@ import type {
 } from "@earendil-works/pi-durable";
 import type { RawAccess } from "rivetkit/db";
 import { migrations } from "rivetkit/unstable/migrations";
-import { PI_DURABLE_TABLES } from "./actor-sqlite.js";
 
 export type PiDatabase = Pick<RawAccess, "execute">;
 
+/** The prefix of Pi Durable's tables and indexes. The app's tables are in the same database. */
+export const PI_DURABLE_PREFIX = "pi_";
+
+/** Pi Durable's tables when `pi()` added the prefix itself. Fixed, because migrations 4 and 5 read it. */
+const UNPREFIXED_TABLES = [
+	"durable_schema",
+	"durable_metadata",
+	"record_ids",
+	"conversations",
+	"entries",
+	"tasks",
+	"submissions",
+	"documents",
+	"document_revisions",
+];
+
 /**
  * `pi()`'s own tables. Pi Durable creates its tables in the same database
- * itself, with the `pi_` prefix `actorSqlite` adds. The `pi_durable` names are
+ * itself, with the `pi_` prefix. The `pi_durable` names are
  * stored in actors' databases, so they stay.
  */
 export const migratePiTables = migrations({
@@ -54,13 +69,31 @@ export const migratePiTables = migrations({
 			version: 4,
 			// Pi Durable's tables of agents from 0.5.1 and earlier have no prefix. Renaming them keeps their data.
 			up: async (db) => {
-				for (const table of PI_DURABLE_TABLES) {
+				for (const table of UNPREFIXED_TABLES) {
 					const [found] = await db.execute(
 						"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
 						table,
 					);
 					if (found)
 						await db.execute(`ALTER TABLE ${table} RENAME TO pi_${table}`);
+				}
+			},
+		},
+		{
+			version: 5,
+			// Agents from 0.5.9 and earlier have Pi Durable's indexes without the prefix.
+			// SQLite can't rename an index, so each one is created again.
+			up: async (db) => {
+				// An index SQLite made for a constraint has no `sql`.
+				const indexes = await db.execute<{ name: string; sql: string }>(
+					`SELECT name, sql FROM sqlite_master
+					 WHERE type = 'index' AND sql IS NOT NULL AND name NOT LIKE 'pi\\_%' ESCAPE '\\'
+					 AND tbl_name IN (${UNPREFIXED_TABLES.map(() => "?").join(", ")})`,
+					...UNPREFIXED_TABLES.map((table) => `pi_${table}`),
+				);
+				for (const { name, sql } of indexes) {
+					await db.execute(`DROP INDEX "${name}"`);
+					await db.execute(sql.replace(name, `pi_${name}`));
 				}
 			},
 		},

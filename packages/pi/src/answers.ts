@@ -1,4 +1,4 @@
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { type AssistantMessage, contentText } from "@earendil-works/pi-ai";
 import {
 	type ConversationId,
 	defineExtension,
@@ -69,7 +69,7 @@ function answerExtension(
 					try {
 						await onAnswer(c, {
 							conversationId: api.conversationId,
-							text: answerText(message),
+							text: contentText(message.content, "") || undefined,
 							message,
 						});
 					} catch (error) {
@@ -83,11 +83,4 @@ function answerExtension(
 			}),
 		],
 	});
-}
-
-function answerText(message: AssistantMessage): string | undefined {
-	const text = message.content
-		.flatMap((block) => (block.type === "text" ? [block.text] : []))
-		.join("");
-	return text === "" ? undefined : text;
 }

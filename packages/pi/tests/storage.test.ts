@@ -11,6 +11,7 @@ import { db, type RawAccess } from "rivetkit/db";
 import { setupTest } from "rivetkit/test";
 import { describe, expect, test } from "vitest";
 import { actorSqlite } from "../src/actor-sqlite.js";
+import { PI_DURABLE_PREFIX } from "../src/storage.js";
 
 function storageConformance(withStorage: StorageConformanceProvider) {
 	return createStorageConformance({
@@ -21,7 +22,9 @@ function storageConformance(withStorage: StorageConformanceProvider) {
 
 function withActorStorage(database: RawAccess): StorageConformanceProvider {
 	return async (use) => {
-		const storage = await SqliteStorage.open(actorSqlite(database));
+		const storage = await SqliteStorage.open(actorSqlite(database), {
+			prefix: PI_DURABLE_PREFIX,
+		});
 		try {
 			await use(storage);
 		} finally {

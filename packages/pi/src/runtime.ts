@@ -44,6 +44,7 @@ import {
 	type PiModelOptions,
 } from "./models.js";
 import { SandboxSlot } from "./sandbox.js";
+import { PI_DURABLE_PREFIX } from "./storage.js";
 import { createPiTelemetry, withCallerSpan } from "./tracing.js";
 import { WakeSlot } from "./wake.js";
 import {
@@ -502,6 +503,7 @@ async function openHarness(
 				? c.run.runOutsideWorkflowSpan(body)
 				: body(),
 		),
+		{ prefix: PI_DURABLE_PREFIX },
 	);
 	const { registry, settings } = options.onAnswer
 		? // `c.pi` is set once the harness opens, before any answer.

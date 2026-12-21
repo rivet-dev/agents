@@ -1,38 +1,9 @@
-import {
-	SQLITE_MIGRATIONS,
-	type SqliteDatabase,
-	type SqliteExecutor,
-	type SqliteValue,
+import type {
+	SqliteDatabase,
+	SqliteExecutor,
+	SqliteValue,
 } from "@earendil-works/pi-durable/storage/sqlite";
 import type { RawAccess } from "rivetkit/db";
-
-/**
- * Pi Durable's tables: the ones its migrations create, and `durable_schema`,
- * which its migration runner creates. The actor's database also holds the
- * app's tables, so Pi's tables are stored with a `pi_` prefix.
- */
-export const PI_DURABLE_TABLES: readonly string[] = [
-	"durable_schema",
-	...SQLITE_MIGRATIONS.flatMap((migration) =>
-		migration.statements.flatMap((statement) => {
-			const table = /^\s*CREATE TABLE (?:IF NOT EXISTS )?(\w+)/i.exec(
-				statement,
-			)?.[1];
-			return table === undefined ? [] : [table];
-		}),
-	),
-];
-
-/** Pi Durable's SQL names its tables only as table references, so whole words are table names. */
-const PI_TABLE_NAMES = new RegExp(
-	`\\b(${PI_DURABLE_TABLES.join("|")})\\b`,
-	"g",
-);
-
-/** Pi Durable's SQL with its table names prefixed. */
-function prefixTables(sql: string): string {
-	return sql.replace(PI_TABLE_NAMES, "pi_$1");
-}
 
 /** Runs `body` so RivetKit records no spans for its database calls. */
 export type OutsideTrace = <T>(body: () => T) => T;
@@ -71,16 +42,15 @@ export function actorSqlite(
 }
 
 /**
- * Pi Durable's SQL against `pi_` tables. Pi Durable names the row type of each
- * query it sends. SQLite returns plain rows, so `get` and `all` take Pi's word
- * for their shape.
+ * Pi Durable names the row type of each query it sends. SQLite returns plain
+ * rows, so `get` and `all` take Pi's word for their shape.
  */
 function actorSqliteExecutor(
 	db: Pick<RawAccess, "execute">,
 	outsideTrace: OutsideTrace,
 ): SqliteExecutor {
 	const execute = (sql: string, ...params: SqliteValue[]) =>
-		outsideTrace(() => db.execute(prefixTables(sql), ...params));
+		outsideTrace(() => db.execute(sql, ...params));
 	return {
 		runCounted: (sql, ...params) =>
 			outsideTrace(() => runCounted(db, sql, params)),
@@ -102,7 +72,7 @@ async function runCounted(
 	sql: string,
 	params: SqliteValue[],
 ): Promise<number> {
-	await tx.execute(prefixTables(sql), ...params);
+	await tx.execute(sql, ...params);
 	const [row] = await tx.execute<{ changes: number }>(
 		"SELECT changes() AS changes",
 	);
