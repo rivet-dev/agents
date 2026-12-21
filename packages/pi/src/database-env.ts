@@ -23,8 +23,8 @@ const SCAN_CHUNK_BYTES = 64 * 1024;
  * Pi Durable's `ExecutionEnv` over files stored in the actor's database, in
  * the `pi_file` table, for Pi's `read`, `write`, and `edit` tools. Directories
  * exist only as the paths of their files. There is no shell, so `exec` fails
- * with `shell_unavailable`, and operations the tools do not use return
- * `not_supported`.
+ * with `shell_unavailable`, and operations other than the tools' and
+ * `listDir` return `not_supported`.
  */
 export function databaseEnv(
 	db: PiDatabase,
@@ -48,6 +48,53 @@ export function databaseEnv(
 				const info = await entry(db, resolved);
 				if (!info) throw notFound(resolved);
 				return info;
+			}),
+		listDir: (path, context) =>
+			attempt(path, context, async (resolved) => {
+				const below = resolved === "/" ? "/" : `${resolved}/`;
+				const rows = await db.execute<{
+					path: string;
+					size: number;
+					mtime_ms: number;
+				}>(
+					`SELECT path, length(content) AS size, mtime_ms FROM pi_file WHERE path > ? AND path < ?`,
+					below,
+					`${below.slice(0, -1)}0`,
+				);
+				if (rows.length === 0) {
+					if (!(await entry(db, resolved))) throw notFound(resolved);
+					throw new FileError(
+						"not_directory",
+						`${resolved} is not a directory`,
+						resolved,
+					);
+				}
+				// Rows are files at any depth. A deeper file makes its top folder a directory entry.
+				const entries = new Map<string, FileInfo>();
+				for (const row of rows) {
+					const [name = "", ...deeper] = row.path
+						.slice(below.length)
+						.split("/");
+					const path = posix.join(resolved, name);
+					if (deeper.length === 0) {
+						entries.set(name, {
+							name,
+							path,
+							kind: "file",
+							size: row.size,
+							mtimeMs: row.mtime_ms,
+						});
+					} else if (!entries.has(name)) {
+						entries.set(name, {
+							name,
+							path,
+							kind: "directory",
+							size: 0,
+							mtimeMs: 0,
+						});
+					}
+				}
+				return [...entries.values()];
 			}),
 		readTextFile: (path, context) =>
 			attempt(path, context, async (resolved) =>
@@ -93,7 +140,6 @@ export function databaseEnv(
 		flushFile: async (path) => notSupported("flushFile", path),
 		flushDir: async (path) => notSupported("flushDir", path),
 		renameFile: async (path) => notSupported("renameFile", path),
-		listDir: async (path) => notSupported("listDir", path),
 		openDirReader: async (path) => notSupported("openDirReader", path),
 		watch: async () => notSupported("watch"),
 		createDir: async (path) => notSupported("createDir", path),
