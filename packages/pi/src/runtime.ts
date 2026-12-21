@@ -286,9 +286,11 @@ async function admit<T>(
 				throw piClosed(host.reason);
 			case "failed":
 				if (waited) throw host.error;
+				waited = true;
 				await dispatch(runtime, { kind: "open" });
 				break;
 			case "idle":
+				waited = true;
 				await dispatch(runtime, { kind: "open" });
 				break;
 			case "opening":
@@ -336,10 +338,10 @@ export async function withHarness<T>(
 	{ startsWork = false }: { startsWork?: boolean } = {},
 ): Promise<T> {
 	const runtime = piRuntime(c);
-	const { open, release } = await admit(runtime, (open) => {
-		runtime.calls += 1;
-		return { open, release: releaseCall(runtime) };
-	});
+	const { open, release } = await admit(runtime, (open) => ({
+		open,
+		release: countPiCall(runtime),
+	}));
 	let unhold = () => {};
 	try {
 		if (startsWork) unhold = await open.wake.hold();
@@ -380,8 +382,12 @@ async function settleWake(
  */
 export type Waiting = <W>(wait: () => Promise<W>) => Promise<W>;
 
-/** Returns a one-shot releaser for a call already added to `runtime.calls`. */
-function releaseCall(runtime: PiRuntime): () => void {
+/**
+ * Counts a call using the harness until the returned one-shot releaser runs,
+ * so a sleep's drain waits for it. It never opens Pi Durable.
+ */
+export function countPiCall(runtime: PiRuntime): () => void {
+	runtime.calls += 1;
 	let counted = true;
 	return () => {
 		if (!counted) return;
@@ -389,6 +395,27 @@ function releaseCall(runtime: PiRuntime): () => void {
 		runtime.calls -= 1;
 		notify(runtime);
 	};
+}
+
+/**
+ * Waits until Pi Durable reopened, or `undefined` when there is nothing to
+ * wait for. `retry` also opens it again after a failed open, as an action
+ * does. It never rejects: reading `c.pi` throws the cause.
+ */
+export function waitForReopen(
+	runtime: PiRuntime,
+	{ retry }: { retry: boolean },
+): Promise<void> | undefined {
+	const { kind } = runtime.host;
+	const retries =
+		retry && kind === "failed" && !runtime.actor?.abortSignal.aborted;
+	if (kind !== "opening" && !retries) return undefined;
+	return admit(runtime, () => {}).catch((error) => {
+		runtime.actor?.log.warn({
+			msg: "pi durable could not open; reading c.pi throws this error",
+			error,
+		});
+	});
 }
 
 /**
@@ -416,10 +443,10 @@ export async function withPiAccess<T>(
 	let open: OpenHarness;
 	let release: () => void;
 	try {
-		({ open, release } = await admit(runtime, (open) => {
-			runtime.calls += 1;
-			return { open, release: releaseCall(runtime) };
-		}));
+		({ open, release } = await admit(runtime, (open) => ({
+			open,
+			release: countPiCall(runtime),
+		})));
 	} catch (error) {
 		c.log.warn({
 			msg: "pi durable could not open; reading c.pi throws this error",
