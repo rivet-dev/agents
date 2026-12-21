@@ -24,7 +24,6 @@ import type {
 	UserActorConfig,
 } from "./actor-types.js";
 import type { PiAnswer } from "./answers.js";
-import type { OpenHarness } from "./host.js";
 import { withExtension } from "./registry.js";
 import {
 	closeHarness,
@@ -342,9 +341,8 @@ export function pi<
 		},
 		// Opening on wake resumes interrupted work, after the app's own onWake.
 		onWake: async (c: PiContext) => {
-			let open: OpenHarness;
 			try {
-				open = await openOnWake(c);
+				await openOnWake(c);
 			} catch (error) {
 				// The actor stays up so actions can report the cause, such as a
 				// schema newer than the code. Using c.pi throws it.
@@ -353,12 +351,11 @@ export function pi<
 					error,
 				});
 				exposePi(c);
-				return userOnWake?.(c);
 			}
 			try {
 				await userOnWake?.(c);
 			} finally {
-				await resumeOnWake(c, open);
+				await resumeOnWake(c);
 			}
 		},
 		run: withPiRun(actorConfig.run),
