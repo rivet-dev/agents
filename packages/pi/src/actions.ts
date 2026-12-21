@@ -1,4 +1,5 @@
 import type { Context } from "@earendil-works/chord/context";
+import { contentText } from "@earendil-works/pi-ai";
 import type {
 	Agent,
 	AgentChange,
@@ -650,9 +651,7 @@ async function answerText(
 	);
 	const message = page.items[0]?.model?.[0];
 	if (message?.role !== "assistant") return undefined;
-	return message.content
-		.map((block) => (block.type === "text" ? block.text : ""))
-		.join("");
+	return contentText(message.content, "");
 }
 
 function errorMessage(error: unknown): string {

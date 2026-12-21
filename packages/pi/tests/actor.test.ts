@@ -215,9 +215,16 @@ function buildRegistry(mock: MockModel, root: string) {
 			nap: (c) => {
 				c.sleep();
 			},
-			// What 0.5.1 stored: Pi Durable's tables without a prefix, and
-			// `pi_file` with its rows, at schema version 2.
+			// What 0.5.1 stored: Pi Durable's tables and indexes without a
+			// prefix, and `pi_file` with its rows, at schema version 2.
 			storeAs051: async (c) => {
+				const indexes = await c.db.execute<{ name: string; sql: string }>(
+					"SELECT name, sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL AND name LIKE 'pi\\_%' ESCAPE '\\'",
+				);
+				for (const { name, sql } of indexes) {
+					await c.db.execute(`DROP INDEX ${name}`);
+					await c.db.execute(sql.replace(name, name.slice("pi_".length)));
+				}
 				for (const table of PI_DURABLE_TABLES_051) {
 					await c.db.execute(`ALTER TABLE pi_${table} RENAME TO ${table}`);
 				}
