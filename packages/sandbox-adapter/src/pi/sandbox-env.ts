@@ -22,8 +22,8 @@ import type { Sandbox } from "../index.js";
  * (`CodingTools`). Paths outside `root` are rejected, and commands never
  * receive the actor host's environment variables.
  *
- * Only the operations Pi's tools use are supported. Every other operation
- * returns a `not_supported` error. Operations return failures instead of
+ * Only the operations Pi's tools use, and `listDir`, are supported. Every
+ * other operation returns a `not_supported` error. Operations return failures instead of
  * throwing. Building the environment throws when `root` is not absolute or
  * `cwd` is outside it. `connect` runs on the first operation that needs the
  * sandbox, so a tool that never touches files or the shell never connects it.
@@ -138,6 +138,8 @@ export function sandboxEnv(
 		},
 		fileInfo: (path, context) =>
 			onFile(path, context, (sandbox, target) => fileInfo(sandbox, target)),
+		listDir: (path, context) =>
+			onFile(path, context, (sandbox, target) => listDir(sandbox, target)),
 		// Pi's tools fall back to the absolute path when canonical paths are not supported.
 		canonicalPath: async (path) => notSupported("canonicalPath", path),
 
@@ -168,7 +170,6 @@ export function sandboxEnv(
 		flushFile: async (path) => notSupported("flushFile", path),
 		flushDir: async (path) => notSupported("flushDir", path),
 		renameFile: async (path) => notSupported("renameFile", path),
-		listDir: async (path) => notSupported("listDir", path),
 		openDirReader: async (path) => notSupported("openDirReader", path),
 		watch: async () => notSupported("watch"),
 		createDir: async (path) => notSupported("createDir", path),
@@ -232,22 +233,62 @@ const STAT_KINDS: Record<string, FileKind> = {
 };
 
 /**
- * GNU and BusyBox `stat` take `-c`. BSD `stat` takes `-f`. GNU `stat -f` reads
- * the file system instead, so the command checks for `-c` on a path that always
- * exists. Falling back after a failure would hide the path's real error.
+ * Defines `pi_stat PATH`, which prints `type|size|modified` of one path. GNU
+ * and BusyBox `stat` take `-c`. BSD `stat` takes `-f`. GNU `stat -f` reads the
+ * file system instead, so this checks for `-c` on a path that always exists.
+ * Falling back after a failure would hide the path's real error.
  */
-function statCommand(path: string): string {
-	const target = shellQuote(path);
-	return `if stat -c %s / >/dev/null 2>&1; then stat -c '%F|%s|%Y' -- ${target}; else stat -f '%HT|%z|%m' -- ${target}; fi`;
-}
+const STAT = `if stat -c %s / >/dev/null 2>&1; then pi_stat() { stat -c '%F|%s|%Y' -- "$1"; }; else pi_stat() { stat -f '%HT|%z|%m' -- "$1"; }; fi`;
 
 async function fileInfo(
 	sandbox: Sandbox,
 	path: string,
 ): Promise<Result<FileInfo, FileError>> {
+	const output = await run(
+		sandbox,
+		`${STAT}; pi_stat ${shellQuote(path)}`,
+		path,
+	);
+	return output.ok ? parseStat(output.value, path) : output;
+}
+
+/**
+ * Prints each entry's name and `pi_stat` line, each ending in a NUL, so any
+ * name parses. An entry removed during the listing has an empty line and is
+ * left out, and so is anything that is not a file, directory, or symlink, as
+ * in Pi's own `listDir`.
+ */
+async function listDir(
+	sandbox: Sandbox,
+	path: string,
+): Promise<Result<FileInfo[], FileError>> {
+	const output = await run(
+		sandbox,
+		`${STAT}; cd -- ${shellQuote(path)} || exit 1; for f in * .[!.]* ..?*; do if [ -e "$f" ] || [ -L "$f" ]; then printf '%s\\0%s\\0' "$f" "$(pi_stat "$f" 2>/dev/null)"; fi; done`,
+		path,
+	);
+	if (!output.ok) return output;
+	const fields = output.value.split("\0");
+	const entries: FileInfo[] = [];
+	for (let i = 0; i + 1 < fields.length; i += 2) {
+		const info = parseStat(
+			fields[i + 1] ?? "",
+			posix.join(path, fields[i] ?? ""),
+		);
+		if (info.ok) entries.push(info.value);
+	}
+	return ok(entries);
+}
+
+/** Runs a file command and returns its stdout, or its failure as a `FileError`. */
+async function run(
+	sandbox: Sandbox,
+	command: string,
+	path: string,
+): Promise<Result<string, FileError>> {
 	let result: Awaited<ReturnType<Sandbox["exec"]>>;
 	try {
-		result = await sandbox.exec(statCommand(path), { cwd: sandbox.cwd });
+		result = await sandbox.exec(command, { cwd: sandbox.cwd });
 	} catch (error) {
 		const cause = toError(error);
 		return err(new FileError("unknown", cause.message, path, cause));
@@ -257,14 +298,17 @@ async function fileInfo(
 		return err(
 			new FileError(
 				code,
-				result.stderr.trim() || `stat exited with ${result.exitCode}`,
+				result.stderr.trim() || `the command exited with ${result.exitCode}`,
 				path,
 			),
 		);
 	}
-	const [rawType = "", size = "", modified = ""] = result.stdout
-		.trim()
-		.split("|");
+	return ok(result.stdout);
+}
+
+/** A `pi_stat` line as a `FileInfo`. */
+function parseStat(line: string, path: string): Result<FileInfo, FileError> {
+	const [rawType = "", size = "", modified = ""] = line.trim().split("|");
 	const type = rawType.toLowerCase();
 	const kind = STAT_KINDS[type];
 	if (!kind) {

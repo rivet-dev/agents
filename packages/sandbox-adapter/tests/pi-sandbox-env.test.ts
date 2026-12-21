@@ -83,6 +83,7 @@ for (const target of targets) {
 		let info: (
 			name: string,
 		) => ReturnType<ReturnType<typeof sandboxEnv>["fileInfo"]>;
+		let env: ReturnType<typeof sandboxEnv>;
 
 		beforeAll(async () => {
 			const started = await target.start();
@@ -102,7 +103,7 @@ for (const target of targets) {
 				},
 			);
 			expect(setup).toMatchObject({ exitCode: 0 });
-			const env = sandboxEnv(async () => started.sandbox, {
+			env = sandboxEnv(async () => started.sandbox, {
 				id: "test",
 				root,
 			});
@@ -139,6 +140,40 @@ for (const target of targets) {
 			expect(await info("dangling")).toMatchObject({
 				ok: true,
 				value: { kind: "symlink", size: "missing".length },
+			});
+		});
+
+		test("listing a directory returns every file, directory, and symlink in it, whatever their names", async () => {
+			const listed = await env.listDir(root, BACKGROUND_CONTEXT);
+			expect(listed.ok).toBe(true);
+			const entries = listed.ok
+				? listed.value.map(({ name, path, kind }) => ({ name, path, kind }))
+				: [];
+			expect(entries.sort((a, b) => a.name.localeCompare(b.name))).toEqual(
+				[
+					["content.txt", "file"],
+					["dangling", "symlink"],
+					["dir", "directory"],
+					["empty.txt", "file"],
+					[AWKWARD_NAME, "file"],
+				]
+					.map(([name, kind]) => ({ name, path: `${root}/${name}`, kind }))
+					.sort((a, b) => a.name.localeCompare(b.name)),
+			);
+			expect(
+				listed.ok && listed.value.find((entry) => entry.name === "content.txt"),
+			).toMatchObject({
+				size: 5,
+				mtimeMs: MODIFIED_MS,
+			});
+		});
+
+		test("listing a missing directory returns not_found", async () => {
+			expect(
+				await env.listDir(`${root}/missing`, BACKGROUND_CONTEXT),
+			).toMatchObject({
+				ok: false,
+				error: { code: "not_found" },
 			});
 		});
 

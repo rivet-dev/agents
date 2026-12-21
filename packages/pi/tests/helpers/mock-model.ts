@@ -3,6 +3,7 @@ import {
 	createFauxCore,
 	fauxAssistantMessage,
 	fauxToolCall,
+	getSystemMessageText,
 	type Message,
 	type SimpleStreamOptions,
 	type ToolCall,
@@ -30,8 +31,8 @@ export interface MockModel {
 	 * them in order, including tool follow-ups and retries; the last one repeats.
 	 */
 	reply(userText: string, ...replies: MockReply[]): void;
-	/** Every model call: the model id and the API key Pi resolved for it. */
-	requests: { model: string; apiKey: string | undefined }[];
+	/** Every model call: the model id, the API key Pi resolved for it, and the text of its system messages. */
+	requests: { model: string; apiKey: string | undefined; system: string }[];
 	/** How many answers are streaming right now. */
 	streaming(): number;
 }
@@ -91,7 +92,15 @@ export function createMockModel(): MockModel {
 				context: TranscriptContext,
 				options?: SimpleStreamOptions,
 			) => {
-				requests.push({ model: model.id, apiKey: options?.apiKey });
+				requests.push({
+					model: model.id,
+					apiKey: options?.apiKey,
+					system: context.messages
+						.flatMap((message) =>
+							message.role === "system" ? [getSystemMessageText(message)] : [],
+						)
+						.join("\n"),
+				});
 				const prompt = context.messages.findLast(
 					(message) => message.role === "user",
 				);
