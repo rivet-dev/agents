@@ -65,6 +65,7 @@ pub fn test_agents_from_env() -> Result<Vec<TestAgentConfig>, TestAgentConfigErr
                     AgentId::Amp,
                     AgentId::Pi,
                     AgentId::Cursor,
+                    AgentId::Agy,
                 ]);
                 continue;
             }
@@ -139,7 +140,7 @@ pub fn test_agents_from_env() -> Result<Vec<TestAgentConfig>, TestAgentConfigErr
                 }
                 credentials_with(anthropic_cred.clone(), openai_cred.clone())
             }
-            AgentId::Pi | AgentId::Cursor => credentials_with(None, None),
+            AgentId::Pi | AgentId::Cursor | AgentId::Agy => credentials_with(None, None),
             AgentId::Mock => credentials_with(None, None),
         };
         configs.push(TestAgentConfig { agent, credentials });
@@ -308,6 +309,7 @@ fn detect_system_agents() -> Vec<AgentId> {
         AgentId::Amp,
         AgentId::Pi,
         AgentId::Cursor,
+        AgentId::Agy,
     ];
     let install_dir = default_install_dir();
     candidates

@@ -24,7 +24,9 @@ use sandbox_agent_agent_credentials::{
     extract_all_credentials, AuthType, CredentialExtractionOptions, ExtractedCredentials,
     ProviderCredentials,
 };
-use sandbox_agent_agent_management::agents::{AgentId, AgentManager, InstallOptions};
+use sandbox_agent_agent_management::agents::{
+    AgentError, AgentId, AgentManager, InstallOptions, InstallResult,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
@@ -1074,43 +1076,66 @@ fn install_agent_local(args: &InstallAgentArgs) -> Result<(), CliError> {
 
     let manager = AgentManager::new(default_install_dir())
         .map_err(|err| CliError::Server(err.to_string()))?;
+    let output = install_agents_with(&agents, args, |agent_id, options| {
+        manager.install(agent_id, options)
+    })?;
+    write_stdout_line(&serde_json::to_string_pretty(&output)?)
+}
 
+fn install_agents_with<F>(
+    agents: &[AgentId],
+    args: &InstallAgentArgs,
+    mut install_one: F,
+) -> Result<Value, CliError>
+where
+    F: FnMut(AgentId, InstallOptions) -> Result<InstallResult, AgentError>,
+{
     if agents.len() == 1 {
-        let result = manager
-            .install(
-                agents[0],
-                InstallOptions {
-                    reinstall: args.reinstall,
-                    version: args.agent_version.clone(),
-                    agent_process_version: args.agent_process_version.clone(),
-                },
-            )
-            .map_err(|err| CliError::Server(err.to_string()))?;
-        let output = install_result_json(result);
-        return write_stdout_line(&serde_json::to_string_pretty(&output)?);
+        let result = install_one(
+            agents[0],
+            InstallOptions {
+                reinstall: args.reinstall,
+                version: args.agent_version.clone(),
+                agent_process_version: args.agent_process_version.clone(),
+            },
+        )
+        .map_err(|err| CliError::Server(err.to_string()))?;
+        return Ok(install_result_json(result));
     }
 
     let mut results = Vec::with_capacity(agents.len());
-    for agent_id in agents {
-        let result = manager
-            .install(
-                agent_id,
-                InstallOptions {
-                    reinstall: args.reinstall,
-                    version: None,
-                    agent_process_version: None,
-                },
-            )
-            .map_err(|err| CliError::Server(err.to_string()))?;
-        results.push(json!({
-            "agent": agent_id.as_str(),
-            "result": install_result_json(result),
-        }));
+    for &agent_id in agents {
+        match install_one(
+            agent_id,
+            InstallOptions {
+                reinstall: args.reinstall,
+                version: None,
+                agent_process_version: None,
+            },
+        ) {
+            Ok(result) => {
+                results.push(json!({
+                    "agent": agent_id.as_str(),
+                    "result": install_result_json(result),
+                }));
+            }
+            Err(AgentError::ManualInstallRequired { instructions, .. }) if args.all => {
+                tracing::warn!(
+                    agent = agent_id.as_str(),
+                    reason = %instructions,
+                    "skipping manual-install agent during --all"
+                );
+                results.push(json!({
+                    "agent": agent_id.as_str(),
+                    "skipped": true,
+                    "reason": instructions,
+                }));
+            }
+            Err(err) => return Err(CliError::Server(err.to_string())),
+        }
     }
 
-    write_stdout_line(&serde_json::to_string_pretty(
-        &json!({ "agents": results }),
-    )?)
+    Ok(json!({ "agents": results }))
 }
 
 fn resolve_install_agents(args: &InstallAgentArgs) -> Result<Vec<AgentId>, CliError> {
@@ -1632,6 +1657,52 @@ mod tests {
             agent_process_version: None,
         })
         .is_err());
+    }
+
+    #[test]
+    fn install_agent_all_skips_manual_install_agent_when_missing() {
+        let fake_install = |agent: AgentId, _options: InstallOptions| match agent {
+            AgentId::Agy => Err(AgentError::ManualInstallRequired {
+                agent,
+                instructions:
+                    "install the Antigravity CLI (`agy`) so that `agy` is available on PATH"
+                        .to_string(),
+            }),
+            _ => Ok(InstallResult {
+                artifacts: Vec::new(),
+                already_installed: true,
+            }),
+        };
+
+        let all_args = InstallAgentArgs {
+            agent: None,
+            all: true,
+            reinstall: false,
+            agent_version: None,
+            agent_process_version: None,
+        };
+        let all_json = install_agents_with(&[AgentId::Agy, AgentId::Mock], &all_args, fake_install)
+            .expect("--all should skip manual-install agents");
+        let entries = all_json["agents"].as_array().expect("agents array");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["agent"], "agy");
+        assert_eq!(entries[0]["skipped"], true);
+        assert!(entries[0]["reason"].as_str().is_some());
+        assert_eq!(entries[1]["agent"], "mock");
+        assert_eq!(entries[1]["result"]["alreadyInstalled"], true);
+
+        let single_args = InstallAgentArgs {
+            agent: Some("agy".to_string()),
+            all: false,
+            reinstall: false,
+            agent_version: None,
+            agent_process_version: None,
+        };
+        let single_result = install_agents_with(&[AgentId::Agy], &single_args, fake_install);
+        assert!(
+            single_result.is_err(),
+            "single-agent install for missing agy should return an error"
+        );
     }
 
     #[test]

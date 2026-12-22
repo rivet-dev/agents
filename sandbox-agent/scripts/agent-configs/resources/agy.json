@@ -1,0 +1,47 @@
+{
+  "defaultModel": "default",
+  "models": [
+    {
+      "id": "default",
+      "name": "Default"
+    }
+  ],
+  "defaultMode": "default",
+  "modes": [
+    {
+      "id": "default",
+      "name": "Default",
+      "description": "Ask before edits and commands, per your permission settings."
+    },
+    {
+      "id": "accept-edits",
+      "name": "Accept edits",
+      "description": "Approve file edits in the workspace without asking."
+    },
+    {
+      "id": "auto",
+      "name": "Auto",
+      "description": "Approve edits and safe commands; ask before irreversible actions."
+    },
+    {
+      "id": "plan",
+      "name": "Plan",
+      "description": "Plan carefully before executing a task."
+    }
+  ],
+  "defaultThoughtLevel": "high",
+  "thoughtLevels": [
+    {
+      "id": "low",
+      "name": "Low"
+    },
+    {
+      "id": "medium",
+      "name": "Medium"
+    },
+    {
+      "id": "high",
+      "name": "High"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+---
+title: "Antigravity"
+description: "Use Antigravity CLI (agy) as a sandbox agent."
+---
+
+## Usage
+
+```typescript
+const session = await client.createSession({
+  agent: "agy",
+});
+```
+
+Ensure the `agy` CLI binary is installed on your `PATH` and authenticated (via `agy login`, `GEMINI_API_KEY`, or `GOOGLE_API_KEY`).
+
+## Capabilities
+
+| Category | Values |
+|----------|--------|
+| **Models** | `default` (available models are discovered dynamically from your local `agy` CLI at session creation) |
+| **Modes** | `default` (default), `accept-edits`, `auto`, `plan` |
+| **Thought levels** | `low`, `medium`, `high` (default) |

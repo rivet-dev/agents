@@ -77,7 +77,7 @@ sandbox-agent install-agent [<AGENT>] [OPTIONS]
 
 | Option | Description |
 |--------|-------------|
-| `--all` | Install every supported agent |
+| `--all` | Install every supported agent (skips agents that require manual installation, such as `agy`, when their binary is not already on `PATH`) |
 | `-r, --reinstall` | Force reinstall |
 | `--agent-version <VERSION>` | Override agent package version (conflicts with `--all`) |
 | `--agent-process-version <VERSION>` | Override agent process version (conflicts with `--all`) |
