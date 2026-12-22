@@ -446,6 +446,29 @@ pub(super) fn agent_capabilities_for(agent: AgentId) -> AgentCapabilities {
     }
 }
 
+pub(super) fn custom_agent_capabilities() -> AgentCapabilities {
+    AgentCapabilities {
+        plan_mode: false,
+        permissions: false,
+        questions: false,
+        tool_calls: true,
+        tool_results: true,
+        text_messages: true,
+        images: false,
+        file_attachments: false,
+        session_lifecycle: true,
+        error_events: true,
+        reasoning: false,
+        status: false,
+        command_execution: false,
+        file_changes: false,
+        mcp_tools: true,
+        streaming_deltas: true,
+        item_started: false,
+        shared_process: false,
+    }
+}
+
 pub(super) fn map_install_result(result: InstallResult) -> AgentInstallResponse {
     AgentInstallResponse {
         already_installed: result.already_installed,

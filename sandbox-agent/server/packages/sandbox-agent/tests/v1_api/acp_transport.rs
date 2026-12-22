@@ -399,3 +399,69 @@ async fn invalid_last_event_id_returns_bad_request() {
         "invalid request: Last-Event-ID must be a positive integer"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+#[serial]
+async fn custom_acp_agent_end_to_end_round_trip() {
+    let custom_bin_root = tempfile::tempdir().expect("custom bin tempdir");
+    let custom_bin_dir = custom_bin_root.path().join("bin");
+    fs::create_dir_all(&custom_bin_dir).expect("create custom bin dir");
+    let custom_bin = custom_bin_dir.join("my-custom-acp");
+    write_stub_agent_process(&custom_bin, "my-custom");
+
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(
+        "SANDBOX_AGENT_CUSTOM_AGENTS".to_string(),
+        json!([
+            { "id": "my-custom", "command": "my-custom-acp", "args": ["acp"] },
+            { "id": "missing-custom", "command": "/nonexistent/custom-agent-bin" }
+        ])
+        .to_string(),
+    );
+
+    let test_app = TestApp::with_options(
+        AuthConfig::disabled(),
+        docker_support::TestAppOptions {
+            env,
+            extra_paths: vec![custom_bin_dir],
+            ..Default::default()
+        },
+        |_| {},
+    );
+
+    let (status, _, body) = send_request(&test_app.app, Method::GET, "/v1/agents", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    let parsed = parse_json(&body);
+    let agents = parsed["agents"].as_array().expect("agents array");
+    assert_eq!(
+        agents.iter().find(|e| e["id"] == "my-custom").unwrap()["installed"],
+        true
+    );
+    assert_eq!(
+        agents.iter().find(|e| e["id"] == "missing-custom").unwrap()["installed"],
+        false
+    );
+
+    let (status, _, body) = send_request(
+        &test_app.app,
+        Method::POST,
+        "/v1/acp/server-custom?agent=my-custom",
+        Some(initialize_payload()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(parse_json(&body)["result"]["echoedMethod"], "initialize");
+
+    let (status, _, body) = send_request(&test_app.app, Method::GET, "/v1/acp", None, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(parse_json(&body)["servers"]
+        .as_array()
+        .expect("servers")
+        .iter()
+        .any(|s| s["serverId"] == "server-custom" && s["agent"] == "my-custom"));
+
+    let sse_chunk = read_first_sse_data_with_last_id(&test_app.app, "server-custom", 0).await;
+    assert_eq!(parse_sse_data(&sse_chunk)["method"], "server/echo");
+}

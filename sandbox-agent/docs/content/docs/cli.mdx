@@ -26,9 +26,11 @@ sandbox-agent server [OPTIONS]
 | `-A, --cors-allow-header <HEADER>` | all | Allowed CORS header (repeatable) |
 | `-C, --cors-allow-credentials` | false | Enable CORS credentials |
 | `--no-telemetry` | false | Disable anonymous telemetry |
+| `--custom-agents-file <PATH>` | - | Path to a JSON file defining custom ACP agents |
 
 ```bash
 sandbox-agent server --port 3000
+sandbox-agent server --custom-agents-file ./custom-agents.json
 ```
 
 Notes:
@@ -36,6 +38,20 @@ Notes:
 - Server logs are redirected to files by default.
 - Set `SANDBOX_AGENT_LOG_STDOUT=1` to force stdout/stderr logging.
 - Use `SANDBOX_AGENT_LOG_DIR` to override log directory.
+- Set `SANDBOX_AGENT_CUSTOM_AGENTS` (JSON array) or `SANDBOX_AGENT_CUSTOM_AGENTS_FILE` (path to JSON file) to register custom ACP agents via environment variables.
+
+Example custom agents JSON file:
+
+```json
+[
+  {
+    "id": "my-agent",
+    "command": "/usr/local/bin/my-agent",
+    "args": ["--stdio"],
+    "env": { "LOG_LEVEL": "info" }
+  }
+]
+```
 
 ## install
 

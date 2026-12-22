@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -117,6 +117,131 @@ impl fmt::Display for AgentId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+const MAX_CUSTOM_AGENT_ID_LEN: usize = 64;
+
+/// Configuration for a user-registered custom ACP agent process.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomAgentConfig {
+    pub id: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+}
+
+impl CustomAgentConfig {
+    pub fn validate(&self) -> Result<(), AgentError> {
+        let invalid = |msg: String| Err(AgentError::InvalidCustomAgent(msg));
+        if self.id.is_empty() || self.id.len() > MAX_CUSTOM_AGENT_ID_LEN {
+            return invalid(format!(
+                "custom agent id '{}' must be 1..={} characters",
+                self.id, MAX_CUSTOM_AGENT_ID_LEN
+            ));
+        }
+        if !self
+            .id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return invalid(format!(
+                "custom agent id '{}' may only contain ASCII alphanumeric characters, '-', and '_'",
+                self.id
+            ));
+        }
+        if AgentId::parse(&self.id.to_ascii_lowercase()).is_some() {
+            return invalid(format!(
+                "custom agent id '{}' conflicts with built-in agent",
+                self.id
+            ));
+        }
+        if self.command.trim().is_empty() || self.command != self.command.trim() {
+            return invalid(format!(
+                "custom agent '{}' command must be non-empty without surrounding whitespace",
+                self.id
+            ));
+        }
+        if self.env.keys().any(|k| k.is_empty() || k.contains('=')) {
+            return invalid(format!(
+                "custom agent '{}' env keys must be non-empty and must not contain '='",
+                self.id
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Unified identifier for either a built-in agent or a registered custom agent.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum AgentTarget {
+    Builtin(AgentId),
+    Custom(String),
+}
+
+impl AgentTarget {
+    pub fn as_str(&self) -> &str {
+        match self {
+            AgentTarget::Builtin(agent) => agent.as_str(),
+            AgentTarget::Custom(id) => id.as_str(),
+        }
+    }
+
+    pub fn builtin(&self) -> Option<AgentId> {
+        match self {
+            AgentTarget::Builtin(agent) => Some(*agent),
+            AgentTarget::Custom(_) => None,
+        }
+    }
+}
+
+impl fmt::Display for AgentTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl From<AgentId> for AgentTarget {
+    fn from(agent: AgentId) -> Self {
+        AgentTarget::Builtin(agent)
+    }
+}
+
+/// Parse and validate custom agent definitions from a JSON array.
+pub fn parse_custom_agents_json(raw: &str) -> Result<Vec<CustomAgentConfig>, AgentError> {
+    let configs: Vec<CustomAgentConfig> = serde_json::from_str(raw).map_err(|err| {
+        AgentError::InvalidCustomAgent(format!("invalid custom agents JSON array: {err}"))
+    })?;
+    validate_custom_agent_list(&configs)?;
+    Ok(configs)
+}
+
+/// Load and validate custom agent definitions from a JSON file.
+pub fn load_custom_agents_file(path: &Path) -> Result<Vec<CustomAgentConfig>, AgentError> {
+    let raw = fs::read_to_string(path).map_err(|err| {
+        AgentError::InvalidCustomAgent(format!(
+            "failed to read custom agents file '{}': {err}",
+            path.display()
+        ))
+    })?;
+    parse_custom_agents_json(&raw)
+}
+
+/// Validate a list of custom agent configs, including case-insensitive duplicate ID checks.
+pub fn validate_custom_agent_list(configs: &[CustomAgentConfig]) -> Result<(), AgentError> {
+    let mut seen = HashSet::with_capacity(configs.len());
+    for config in configs {
+        config.validate()?;
+        if !seen.insert(config.id.to_ascii_lowercase()) {
+            return Err(AgentError::InvalidCustomAgent(format!(
+                "duplicate custom agent id '{}'",
+                config.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,6 +372,7 @@ pub struct AgentManager {
     install_dir: PathBuf,
     platform: Platform,
     registry_url: Url,
+    custom_agents: Vec<CustomAgentConfig>,
 }
 
 impl AgentManager {
@@ -255,6 +381,7 @@ impl AgentManager {
             install_dir: install_dir.into(),
             platform: Platform::detect()?,
             registry_url: registry_url_from_env()?,
+            custom_agents: Vec::new(),
         })
     }
 
@@ -266,7 +393,89 @@ impl AgentManager {
             install_dir: install_dir.into(),
             platform,
             registry_url,
+            custom_agents: Vec::new(),
         }
+    }
+
+    pub fn with_custom_agents(
+        mut self,
+        agents: Vec<CustomAgentConfig>,
+    ) -> Result<Self, AgentError> {
+        for agent in agents {
+            self.register_custom_agent(agent)?;
+        }
+        Ok(self)
+    }
+
+    pub fn register_custom_agent(&mut self, config: CustomAgentConfig) -> Result<(), AgentError> {
+        config.validate()?;
+        if self
+            .custom_agents
+            .iter()
+            .any(|existing| existing.id.eq_ignore_ascii_case(&config.id))
+        {
+            return Err(AgentError::InvalidCustomAgent(format!(
+                "duplicate custom agent id '{}'",
+                config.id
+            )));
+        }
+        self.custom_agents.push(config);
+        Ok(())
+    }
+
+    pub fn custom_agents(&self) -> &[CustomAgentConfig] {
+        &self.custom_agents
+    }
+
+    pub fn get_custom_agent(&self, id: &str) -> Option<&CustomAgentConfig> {
+        self.custom_agents.iter().find(|agent| agent.id == id)
+    }
+
+    pub fn resolve_agent_target(&self, id: &str) -> Option<AgentTarget> {
+        if let Some(builtin) = AgentId::parse(id) {
+            return Some(AgentTarget::Builtin(builtin));
+        }
+        if self.get_custom_agent(id).is_some() {
+            return Some(AgentTarget::Custom(id.to_string()));
+        }
+        None
+    }
+
+    pub fn resolve_custom_command_path(&self, spec: &CustomAgentConfig) -> Option<PathBuf> {
+        find_in_path(&spec.command)
+    }
+
+    pub fn is_custom_agent_installed(&self, spec: &CustomAgentConfig) -> bool {
+        self.resolve_custom_command_path(spec).is_some()
+    }
+
+    pub fn resolve_custom_agent_process(
+        &self,
+        spec: &CustomAgentConfig,
+    ) -> Result<AgentProcessLaunchSpec, AgentError> {
+        let started = Instant::now();
+        let program = self.resolve_custom_command_path(spec).ok_or_else(|| {
+            AgentError::CustomAgentCommandNotFound {
+                agent: spec.id.clone(),
+                command: spec.command.clone(),
+            }
+        })?;
+        let launch = AgentProcessLaunchSpec {
+            program,
+            args: spec.args.clone(),
+            env: spec.env.clone(),
+            source: InstallSource::LocalPath,
+            version: None,
+        };
+        tracing::info!(
+            agent = spec.id.as_str(),
+            source = ?launch.source,
+            program = %launch.program.display(),
+            args = ?launch.args,
+            total_ms = elapsed_ms(started),
+            "agent_manager.resolve_custom_agent_process: resolved custom agent"
+        );
+        Ok(launch)
     }
 
     pub fn install_dir(&self) -> &Path {
@@ -964,6 +1173,10 @@ pub enum AgentError {
         "npm is required to install {agent}. install npm, then run step 3: `sandbox-agent install-agent {agent}`"
     )]
     MissingNpm { agent: AgentId },
+    #[error("invalid custom agent configuration: {0}")]
+    InvalidCustomAgent(String),
+    #[error("custom agent '{agent}' command not found: {command}")]
+    CustomAgentCommandNotFound { agent: String, command: String },
 }
 
 /// Looks up the pinned adapter entry from `adapters.json` for the given agent ID.
@@ -1252,21 +1465,43 @@ fn unpack_archive(bytes: &[u8], url: &Url, destination: &Path) -> Result<(), Age
     )))
 }
 
-fn find_in_path(binary_name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for path in std::env::split_paths(&path_var) {
-        let candidate = path.join(binary_name);
-        if candidate.exists() {
-            return Some(candidate);
-        }
-        if cfg!(windows) {
-            let candidate_exe = path.join(format!("{binary_name}.exe"));
-            if candidate_exe.exists() {
-                return Some(candidate_exe);
+#[cfg(unix)]
+fn is_executable_file(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path)
+        .map(|metadata| metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0))
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable_file(path: &Path) -> bool {
+    path.is_file()
+}
+
+fn find_executable_at(path: PathBuf) -> Option<PathBuf> {
+    if is_executable_file(&path) {
+        return Some(path);
+    }
+    if cfg!(windows) && path.extension().is_none() {
+        for ext in ["exe", "cmd", "bat"] {
+            let candidate = path.with_extension(ext);
+            if is_executable_file(&candidate) {
+                return Some(candidate);
             }
         }
     }
     None
+}
+
+fn find_in_path(command: &str) -> Option<PathBuf> {
+    if command.trim().is_empty() {
+        return None;
+    }
+    if command.contains('/') || command.contains('\\') {
+        return find_executable_at(PathBuf::from(command));
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var).find_map(|dir| find_executable_at(dir.join(command)))
 }
 
 fn download_bytes(url: &Url) -> Result<Vec<u8>, AgentError> {
@@ -2128,5 +2363,130 @@ exit 0
             result2.already_installed,
             "cursor re-install should be idempotent"
         );
+    }
+
+    #[test]
+    fn custom_agents_json_and_validation() {
+        let parsed = parse_custom_agents_json(
+            r#"[{"id":"my-agent","command":"my-bin","args":["acp"],"env":{"FOO":"bar"}}]"#,
+        )
+        .expect("parse valid json");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "my-agent");
+        assert_eq!(parsed[0].args, vec!["acp"]);
+        assert_eq!(parsed[0].env.get("FOO").map(String::as_str), Some("bar"));
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let file = temp_dir.path().join("agents.json");
+        fs::write(&file, r#"[{"id":"from-file","command":"/bin/echo"}]"#).expect("write");
+        assert_eq!(
+            load_custom_agents_file(&file).expect("load")[0].id,
+            "from-file"
+        );
+
+        for (id, command) in [
+            ("", "bin"),
+            ("bad/id", "bin"),
+            ("codex", "bin"),
+            ("Codex", "bin"),
+            ("valid", ""),
+            ("valid", " /bin/a "),
+        ] {
+            let cfg = CustomAgentConfig {
+                id: id.into(),
+                command: command.into(),
+                args: Vec::new(),
+                env: HashMap::new(),
+            };
+            assert!(
+                cfg.validate().is_err(),
+                "expected err for ({id}, {command})"
+            );
+        }
+
+        // Reject duplicate IDs (case-insensitive) and invalid env keys.
+        assert!(parse_custom_agents_json(
+            r#"[{"id":"MyBot","command":"a"},{"id":"mybot","command":"b"}]"#
+        )
+        .is_err());
+        assert!(
+            parse_custom_agents_json(r#"[{"id":"bad-env","command":"a","env":{"A=B":"1"}}]"#)
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn custom_agent_path_resolution_and_executable_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _env_lock = env_lock().lock().expect("env lock");
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let first_dir = temp_dir.path().join("first");
+        let second_dir = temp_dir.path().join("second");
+        fs::create_dir_all(&first_dir).expect("first dir");
+        fs::create_dir_all(&second_dir).expect("second dir");
+
+        let non_exec = first_dir.join("my-tool");
+        fs::write(&non_exec, "#!/usr/bin/env sh\nexit 0\n").expect("write non-exec");
+        let mut perms = fs::metadata(&non_exec).expect("meta").permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&non_exec, perms).expect("chmod 644");
+
+        let exec_bin = second_dir.join("my-tool");
+        write_exec(&exec_bin, "#!/usr/bin/env sh\nexit 0\n");
+        let direct_bin = temp_dir.path().join("direct-agent");
+        write_exec(&direct_bin, "#!/usr/bin/env sh\nexit 0\n");
+
+        let combined_path = std::env::join_paths([&first_dir, &second_dir]).expect("join PATH");
+        let _path_guard = EnvVarGuard::set("PATH", &combined_path);
+
+        let via_path = CustomAgentConfig {
+            id: "via-path".into(),
+            command: "my-tool".into(),
+            args: vec!["acp".into()],
+            env: HashMap::from([("CUSTOM_ENV".into(), "1".into())]),
+        };
+        let via_direct = CustomAgentConfig {
+            id: "via-direct".into(),
+            command: direct_bin.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env: HashMap::new(),
+        };
+        let missing = CustomAgentConfig {
+            id: "missing".into(),
+            command: non_exec.to_string_lossy().into_owned(),
+            args: Vec::new(),
+            env: HashMap::new(),
+        };
+
+        let manager = AgentManager::with_platform(temp_dir.path(), Platform::LinuxX64)
+            .with_custom_agents(vec![via_path.clone(), via_direct.clone(), missing.clone()])
+            .expect("register");
+
+        assert_eq!(
+            manager.resolve_agent_target("codex"),
+            Some(AgentTarget::Builtin(AgentId::Codex))
+        );
+        assert_eq!(
+            manager.resolve_agent_target("via-path"),
+            Some(AgentTarget::Custom("via-path".into()))
+        );
+        assert_eq!(manager.resolve_agent_target("unknown"), None);
+
+        let launch = manager
+            .resolve_custom_agent_process(&via_path)
+            .expect("resolve PATH");
+        assert_eq!(launch.program, exec_bin);
+        assert_eq!(launch.args, vec!["acp"]);
+        assert_eq!(launch.env.get("CUSTOM_ENV").map(String::as_str), Some("1"));
+        assert_eq!(
+            manager.resolve_custom_command_path(&via_direct),
+            Some(direct_bin)
+        );
+        assert!(matches!(
+            manager.resolve_custom_agent_process(&missing),
+            Err(AgentError::CustomAgentCommandNotFound { .. })
+        ));
     }
 }

@@ -18,7 +18,8 @@ use axum::{Json, Router};
 use futures::stream;
 use futures::StreamExt;
 use sandbox_agent_agent_management::agents::{
-    AgentId, AgentManager, InstallOptions, InstallResult, InstallSource, InstalledArtifactKind,
+    AgentId, AgentManager, AgentTarget, CustomAgentConfig, InstallOptions, InstallResult,
+    InstallSource, InstalledArtifactKind,
 };
 use sandbox_agent_agent_management::credentials::{
     extract_all_credentials, CredentialExtractionOptions,
@@ -1504,10 +1505,10 @@ async fn get_v1_agents(
     let has_openai = credentials.openai.is_some();
 
     let instances = state.acp_proxy().list_instances().await;
-    let mut active_by_agent = HashMap::<AgentId, Vec<i64>>::new();
+    let mut active_by_agent = HashMap::<String, Vec<i64>>::new();
     for instance in instances {
         active_by_agent
-            .entry(instance.agent)
+            .entry(instance.agent.as_str().to_string())
             .or_default()
             .push(instance.created_at_ms);
     }
@@ -1520,21 +1521,9 @@ async fn get_v1_agents(
         let capabilities = agent_capabilities_for(agent_id);
         let installed = state.agent_manager().is_installed(agent_id);
         let credentials_available = credentials_available_for(agent_id, has_anthropic, has_openai);
-
-        let server_status = active_by_agent.get(&agent_id).map(|created_times| {
-            let uptime_ms = created_times
-                .iter()
-                .min()
-                .map(|created| now_ms().saturating_sub(*created) as u64);
-            ServerStatusInfo {
-                status: if created_times.is_empty() {
-                    ServerStatus::Stopped
-                } else {
-                    ServerStatus::Running
-                },
-                uptime_ms,
-            }
-        });
+        let server_status = active_by_agent
+            .get(agent_id.as_str())
+            .and_then(|times| server_status_from_times(times));
 
         agents.push(AgentInfo {
             id: agent_id.as_str().to_string(),
@@ -1547,6 +1536,18 @@ async fn get_v1_agents(
             config_options: None,
             config_error: None,
         });
+    }
+
+    for custom in state.agent_manager().custom_agents() {
+        let server_status = active_by_agent
+            .get(&custom.id)
+            .and_then(|times| server_status_from_times(times));
+        agents.push(build_custom_agent_info(
+            &state.agent_manager(),
+            custom,
+            load_config,
+            server_status,
+        ));
     }
 
     if load_config {
@@ -1630,9 +1631,37 @@ async fn get_v1_agent(
     Path(agent): Path<String>,
     Query(query): Query<AgentsQuery>,
 ) -> Result<Json<AgentInfo>, ApiError> {
-    let agent_id = AgentId::parse(&agent).ok_or_else(|| SandboxError::UnsupportedAgent {
-        agent: agent.clone(),
-    })?;
+    let target = state
+        .agent_manager()
+        .resolve_agent_target(&agent)
+        .ok_or_else(|| SandboxError::UnsupportedAgent {
+            agent: agent.clone(),
+        })?;
+
+    let instances = state.acp_proxy().list_instances().await;
+    let created_times: Vec<i64> = instances
+        .iter()
+        .filter(|i| i.agent == target)
+        .map(|i| i.created_at_ms)
+        .collect();
+
+    let server_status = server_status_from_times(&created_times);
+
+    let agent_id = match target {
+        AgentTarget::Builtin(agent_id) => agent_id,
+        AgentTarget::Custom(custom_id) => {
+            let manager = state.agent_manager();
+            let custom = manager
+                .get_custom_agent(&custom_id)
+                .ok_or(SandboxError::UnsupportedAgent { agent: custom_id })?;
+            return Ok(Json(build_custom_agent_info(
+                &manager,
+                custom,
+                query.config.unwrap_or(false),
+                server_status,
+            )));
+        }
+    };
 
     let credentials = tokio::task::spawn_blocking(move || {
         extract_all_credentials(&CredentialExtractionOptions::new())
@@ -1645,29 +1674,9 @@ async fn get_v1_agent(
     let has_anthropic = credentials.anthropic.is_some();
     let has_openai = credentials.openai.is_some();
 
-    let instances = state.acp_proxy().list_instances().await;
-    let created_times: Vec<i64> = instances
-        .iter()
-        .filter(|i| i.agent == agent_id)
-        .map(|i| i.created_at_ms)
-        .collect();
-
     let capabilities = agent_capabilities_for(agent_id);
     let installed = state.agent_manager().is_installed(agent_id);
     let credentials_available = credentials_available_for(agent_id, has_anthropic, has_openai);
-
-    let server_status = if created_times.is_empty() {
-        None
-    } else {
-        let uptime_ms = created_times
-            .iter()
-            .min()
-            .map(|created| now_ms().saturating_sub(*created) as u64);
-        Some(ServerStatusInfo {
-            status: ServerStatus::Running,
-            uptime_ms,
-        })
-    };
 
     let mut info = AgentInfo {
         id: agent_id.as_str().to_string(),
@@ -1809,9 +1818,50 @@ async fn post_v1_agent_install(
     Path(agent): Path<String>,
     Json(request): Json<AgentInstallRequest>,
 ) -> Result<Json<AgentInstallResponse>, ApiError> {
-    let agent_id = AgentId::parse(&agent).ok_or_else(|| SandboxError::UnsupportedAgent {
-        agent: agent.clone(),
-    })?;
+    let target = state
+        .agent_manager()
+        .resolve_agent_target(&agent)
+        .ok_or_else(|| SandboxError::UnsupportedAgent {
+            agent: agent.clone(),
+        })?;
+
+    let agent_id = match target {
+        AgentTarget::Builtin(agent_id) => agent_id,
+        AgentTarget::Custom(custom_id) => {
+            let custom = state
+                .agent_manager()
+                .get_custom_agent(&custom_id)
+                .cloned()
+                .ok_or_else(|| SandboxError::UnsupportedAgent {
+                    agent: custom_id.clone(),
+                })?;
+            if request.reinstall == Some(true)
+                || request.agent_version.is_some()
+                || request.agent_process_version.is_some()
+            {
+                return Err(SandboxError::InvalidRequest {
+                    message: format!(
+                        "custom agent '{}' is managed externally and cannot be reinstalled or version-pinned via install",
+                        custom.id
+                    ),
+                }
+                .into());
+            }
+            if state.agent_manager().is_custom_agent_installed(&custom) {
+                return Ok(Json(AgentInstallResponse {
+                    already_installed: true,
+                    artifacts: Vec::new(),
+                }));
+            }
+            return Err(SandboxError::InvalidRequest {
+                message: format!(
+                    "custom agent '{}' is managed externally and its command '{}' was not found on PATH or disk; install it manually before use",
+                    custom.id, custom.command
+                ),
+            }
+            .into());
+        }
+    };
 
     let manager = state.agent_manager();
     let reinstall = request.reinstall.unwrap_or(false);
@@ -3193,13 +3243,14 @@ async fn post_v1_acp(
         })?;
 
     let bootstrap_agent = match query.agent {
-        Some(agent) => {
-            Some(
-                AgentId::parse(&agent).ok_or_else(|| SandboxError::UnsupportedAgent {
+        Some(agent) => Some(
+            state
+                .agent_manager()
+                .resolve_agent_target(&agent)
+                .ok_or_else(|| SandboxError::UnsupportedAgent {
                     agent: agent.clone(),
                 })?,
-            )
-        }
+        ),
         None => None,
     };
 
@@ -3444,9 +3495,206 @@ where
     })
 }
 
+fn server_status_from_times(created_times: &[i64]) -> Option<ServerStatusInfo> {
+    let earliest = created_times.iter().min()?;
+    Some(ServerStatusInfo {
+        status: ServerStatus::Running,
+        uptime_ms: Some(now_ms().saturating_sub(*earliest) as u64),
+    })
+}
+
+fn build_custom_agent_info(
+    manager: &AgentManager,
+    custom: &CustomAgentConfig,
+    include_path: bool,
+    server_status: Option<ServerStatusInfo>,
+) -> AgentInfo {
+    let resolved_path = manager.resolve_custom_command_path(custom);
+    AgentInfo {
+        id: custom.id.clone(),
+        installed: resolved_path.is_some(),
+        credentials_available: true,
+        version: None,
+        path: include_path
+            .then_some(resolved_path)
+            .flatten()
+            .map(|p| p.to_string_lossy().to_string()),
+        capabilities: custom_agent_capabilities(),
+        server_status,
+        config_options: None,
+        config_error: None,
+    }
+}
+
 fn now_ms() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+mod custom_agent_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Method;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    async fn send_json(
+        router: &Router,
+        method: Method,
+        uri: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let req_body = match body {
+            Some(v) => {
+                builder = builder.header(header::CONTENT_TYPE, "application/json");
+                Body::from(v.to_string())
+            }
+            None => Body::empty(),
+        };
+        let resp = router
+            .clone()
+            .oneshot(builder.body(req_body).expect("request"))
+            .await
+            .expect("response");
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.expect("body").to_bytes();
+        let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, parsed)
+    }
+
+    #[tokio::test]
+    async fn custom_agent_http_and_acp_round_trip() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let bin = temp_dir.path().join("stub-acp");
+        fs::write(
+            &bin,
+            concat!(
+                "#!/usr/bin/env sh\n",
+                "while IFS= read -r line; do\n",
+                "  method=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"method\"[[:space:]]*:[[:space:]]*\"\\([^\"]*\\)\".*/\\1/p')\n",
+                "  id=$(printf '%s\\n' \"$line\" | sed -n 's/.*\"id\"[[:space:]]*:[[:space:]]*\\([^,}]*\\).*/\\1/p')\n",
+                "  [ \"$method\" = \"test/exit\" ] && exit 0\n",
+                "  [ -n \"$method\" ] && [ -n \"$id\" ] && ",
+                "printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"echoedMethod\":\"%s\",\"arg\":\"%s\",\"env\":\"%s\"}}\\n' ",
+                "\"$id\" \"$method\" \"${1:-}\" \"${CUSTOM_TAG:-}\"\n",
+                "done\n",
+            ),
+        )
+        .expect("write stub");
+        let mut perms = fs::metadata(&bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&bin, perms).expect("chmod");
+
+        let manager = AgentManager::new(temp_dir.path().join("install"))
+            .expect("manager")
+            .with_custom_agents(vec![
+                CustomAgentConfig {
+                    id: "my-custom".into(),
+                    command: bin.to_string_lossy().into_owned(),
+                    args: vec!["acp".into()],
+                    env: HashMap::from([("CUSTOM_TAG".into(), "ok".into())]),
+                },
+                CustomAgentConfig {
+                    id: "missing-custom".into(),
+                    command: "/nonexistent/custom-acp".into(),
+                    args: Vec::new(),
+                    env: HashMap::new(),
+                },
+            ])
+            .expect("register");
+
+        let state = Arc::new(AppState::new(AuthConfig::disabled(), manager));
+        let (router, state) = build_router_with_state(state);
+
+        let (status, body) = send_json(&router, Method::GET, "/v1/agents", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let agents = body["agents"].as_array().expect("agents");
+        assert_eq!(
+            agents.iter().find(|a| a["id"] == "my-custom").unwrap()["installed"],
+            true
+        );
+        assert_eq!(
+            agents.iter().find(|a| a["id"] == "missing-custom").unwrap()["installed"],
+            false
+        );
+
+        let (status, single) = send_json(
+            &router,
+            Method::GET,
+            "/v1/agents/my-custom?config=true",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(single["path"], bin.to_string_lossy().as_ref());
+
+        let (status, install) = send_json(
+            &router,
+            Method::POST,
+            "/v1/agents/my-custom/install",
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(install["already_installed"], true);
+
+        let (status, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/agents/my-custom/install",
+            Some(json!({ "reinstall": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let (status, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/acp/srv-missing?agent=missing-custom",
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+
+        let (status, init) = send_json(
+            &router,
+            Method::POST,
+            "/v1/acp/srv-custom?agent=my-custom",
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(init["result"]["echoedMethod"], "initialize");
+        assert_eq!(init["result"]["arg"], "acp");
+        assert_eq!(init["result"]["env"], "ok");
+
+        let (status, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/acp/srv-custom?agent=codex",
+            Some(json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let (status, _) = send_json(
+            &router,
+            Method::POST,
+            "/v1/acp/srv-custom",
+            Some(json!({ "jsonrpc": "2.0", "method": "test/exit" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+
+        let (status, _) = send_json(&router, Method::DELETE, "/v1/acp/srv-custom", None).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+
+        shutdown_servers(&state).await;
+    }
 }
