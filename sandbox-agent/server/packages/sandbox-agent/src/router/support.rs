@@ -99,6 +99,25 @@ fn hex_nibble(b: u8) -> Option<u8> {
 
 pub(super) type PinBoxSseStream = crate::acp_proxy_runtime::PinBoxSseStream;
 
+fn qoder_credentials_available() -> bool {
+    let env = |key| std::env::var(key).ok().filter(|s| !s.trim().is_empty());
+    if env("QODER_PERSONAL_ACCESS_TOKEN").is_some() {
+        return true;
+    }
+    // Qoder stores its opaque login record separately from machine_id, which
+    // it creates even on an unauthenticated launch. Never read the token.
+    let config = env("QODER_CONFIG_DIR").map(PathBuf::from).or_else(|| {
+        let home = env("QODER_CLI_HOME")
+            .map(PathBuf::from)
+            .or_else(dirs::home_dir)?;
+        let name = env("QODER_CONFIG_DIR_NAME").unwrap_or_else(|| ".qoder".into());
+        Some(home.join(name))
+    });
+    config.is_some_and(|dir| {
+        fs::metadata(dir.join(".auth/user")).is_ok_and(|m| m.is_file() && m.len() > 0)
+    })
+}
+
 pub(super) fn credentials_available_for(
     agent: AgentId,
     has_anthropic: bool,
@@ -109,6 +128,7 @@ pub(super) fn credentials_available_for(
         AgentId::Codex => has_openai,
         AgentId::Opencode => has_anthropic || has_openai,
         AgentId::Pi | AgentId::Cursor => true,
+        AgentId::Qoder => qoder_credentials_available(),
         AgentId::Mock => true,
     }
 }
@@ -145,6 +165,7 @@ pub(super) fn fallback_config_options(agent: AgentId) -> Vec<Value> {
         AgentId::Codex => CODEX.clone(),
         AgentId::Opencode => OPENCODE.clone(),
         AgentId::Cursor => CURSOR.clone(),
+        AgentId::Qoder => Vec::new(),
         // Amp returns empty configOptions from session/new but exposes modes via
         // the `modes` field. The model is hardcoded. Modes discovered from ACP
         // session/new response (amp-acp v0.7.0).
@@ -403,8 +424,8 @@ pub(super) fn agent_capabilities_for(agent: AgentId) -> AgentCapabilities {
             item_started: true,
             shared_process: false,
         },
-        AgentId::Cursor => AgentCapabilities {
-            plan_mode: true,
+        AgentId::Cursor | AgentId::Qoder => AgentCapabilities {
+            plan_mode: agent == AgentId::Cursor,
             permissions: true,
             questions: false,
             tool_calls: true,
@@ -418,7 +439,7 @@ pub(super) fn agent_capabilities_for(agent: AgentId) -> AgentCapabilities {
             status: false,
             command_execution: false,
             file_changes: false,
-            mcp_tools: false,
+            mcp_tools: agent == AgentId::Qoder,
             streaming_deltas: true,
             item_started: true,
             shared_process: false,
@@ -636,6 +657,7 @@ pub(super) fn build_provider_payload_for_opencode(_state: &Arc<AppState>) -> Val
         AgentId::Opencode,
         AgentId::Pi,
         AgentId::Cursor,
+        AgentId::Qoder,
     ];
 
     let has_anthropic = std::env::var("ANTHROPIC_API_KEY").is_ok();
@@ -648,7 +670,16 @@ pub(super) fn build_provider_payload_for_opencode(_state: &Arc<AppState>) -> Val
     for &agent in agents {
         let agent_str = agent.as_str();
 
-        let options = fallback_config_options(agent);
+        // OpenCode needs a selectable model before session creation. Keep the
+        // synthetic default out of the native API, where Qoder supplies its own choices.
+        let options = if agent == AgentId::Qoder {
+            vec![json!({
+                "category": "model", "currentValue": "default",
+                "options": [{"value": "default", "name": "Qoder Default"}]
+            })]
+        } else {
+            fallback_config_options(agent)
+        };
         let model_option = options
             .iter()
             .find(|opt| opt.get("category").and_then(Value::as_str) == Some("model"));
@@ -721,6 +752,7 @@ fn agent_display_name(agent: AgentId) -> &'static str {
         AgentId::Opencode => "OpenCode",
         AgentId::Pi => "Pi",
         AgentId::Cursor => "Cursor Agent",
+        AgentId::Qoder => "Qoder CLI",
     }
 }
 

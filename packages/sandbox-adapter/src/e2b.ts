@@ -57,33 +57,44 @@ function e2bSandbox(sandbox: E2BSandbox, cwd: string): Sandbox {
 	return {
 		cwd,
 		exec: async (command, options) => {
+			if (options.signal?.aborted) throw new Error("aborted");
 			const handle = await sandbox.commands.run(command, {
 				background: true,
 				cwd: options.cwd,
 				envs: options.env,
 				// The SDK applies a 60 second deadline when this is undefined. 0 disables it.
 				timeoutMs: options.timeoutMs ?? 0,
-				onStdout: (data) => options.onData?.(Buffer.from(data)),
+				onStdout: async (data) => {
+					if (options.onStdout) await options.onStdout(Buffer.from(data));
+					return options.onData?.(Buffer.from(data));
+				},
 				onStderr: (data) => options.onData?.(Buffer.from(data)),
 			});
-			const kill = () => void handle.kill();
-			options.signal?.addEventListener("abort", kill, { once: true });
-			const result = await handle
-				.wait()
+			// An aborted command may never close its output stream. Race the signal
+			// against wait() and finish cleanup before releasing the caller.
+			const aborted = Promise.withResolvers<"aborted">();
+			const abort = () => aborted.resolve("aborted");
+			if (options.signal?.aborted) abort();
+			else options.signal?.addEventListener("abort", abort, { once: true });
+			const result = await Promise.race([aborted.promise, handle.wait()])
 				.catch((error: unknown) => {
-					// E2B throws when a command exits non-zero. That is a normal result for a tool.
 					if (error instanceof CommandExitError) return error;
-					// The deadline ends the output stream but leaves the process running.
 					if (error instanceof TimeoutError && options.timeoutMs !== undefined)
-						return "timeout";
+						return "timeout" as const;
 					throw error;
 				})
-				.finally(() => options.signal?.removeEventListener("abort", kill));
-			if (options.signal?.aborted) throw new Error("aborted");
-			if (result === "timeout") {
-				await handle.kill();
+				.finally(() => options.signal?.removeEventListener("abort", abort));
+			if (result === "aborted" || result === "timeout") {
+				// Stop late output callbacks even if the remote kill RPC fails.
+				try {
+					await handle.kill().catch(() => handle.kill());
+				} finally {
+					await handle.disconnect();
+				}
+				if (options.signal?.aborted) throw new Error("aborted");
 				return { exitCode: null, timedOut: true, stdout: "", stderr: "" };
 			}
+			if (options.signal?.aborted) throw new Error("aborted");
 			return {
 				exitCode: result.exitCode,
 				timedOut: false,

@@ -21,6 +21,8 @@ export interface SandboxExecOptions {
 	signal?: AbortSignal;
 	/** Receives stdout and stderr chunks as the sandbox reports them. */
 	onData?: (chunk: Uint8Array) => void;
+	/** Receives only stdout on E2B, independently of the combined onData stream. */
+	onStdout?: (chunk: Uint8Array) => void;
 }
 
 export interface SandboxExecResult {

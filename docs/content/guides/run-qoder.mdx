@@ -1,0 +1,116 @@
+---
+title: "Qoder CLI"
+description: "Run Qoder CLI in an E2B sandbox, stream native JSON events to your app, and resume a conversation from a Rivet Actor."
+---
+
+import ExampleLinkBar from "@/components/docs/ExampleLinkBar.astro";
+
+<ExampleLinkBar href="https://github.com/rivet-dev/agents/tree/main/examples/docs/run-qoder" />
+
+<Diagram
+  id="run-qoder"
+  label="Your app calls prompt on the qoderSession Actor for that session. The Actor calls create or connect on the sandbox adapter to get its sandbox on E2B. The adapter's exec runs qodercli -p in the sandbox, and Qoder CLI contacts the Qoder service. The adapter passes the output back to the Actor through onStdout, and the Actor broadcasts each event to your app as an output event. The Actor keeps the transcript and the sandbox id. The numbers show the order of the calls. There is one Actor and one sandbox per session."
+  stackLabel="One per session"
+  width={940}
+  nodes={[
+    { id: "app", x: 20, y: 90, w: 150, title: "Your app", subtitle: "prompt, live output" },
+    { id: "actor", x: 300, y: 90, w: 190, product: "actors", stack: true, title: "`qoderSession`", subtitle: "transcript, sandbox id" },
+    { id: "adapter", x: 655, y: 90, title: "`sandbox-adapter`", subtitle: "`Sandbox` API" },
+    { id: "sandbox", x: 595, y: 250, w: 290, title: "E2B sandbox", subtitle: "Qoder CLI and session files" },
+    { id: "model", x: 300, y: 250, w: 145, title: "Qoder", subtitle: "runs the model" },
+  ]}
+  edges={[
+    { from: "app", to: "actor", label: "`prompt`", step: 1 },
+    { from: "actor", to: "adapter", fromOffset: -12, toOffset: -12, label: "`create`, `connect`", step: 2 },
+    { from: "adapter", to: "sandbox", label: "`exec` runs `qodercli -p`", step: 3 },
+    { from: "sandbox", to: "model", label: "model calls", step: 4 },
+    { from: "adapter", to: "actor", kind: "reply", fromOffset: 12, toOffset: 12, label: "`onStdout`", labelAt: [572, 160], step: 5 },
+    { from: "actor", to: "app", kind: "reply", fromSide: "top", toSide: "top", via: [[395, 40], [95, 40]], label: "`output` events", step: 6 },
+  ]}
+/>
+
+Give each conversation a Rivet Actor and an E2B sandbox. The Actor runs Qoder CLI directly in the sandbox and sends each JSON event to your app. Ask a follow-up with the same Actor key to reuse the sandbox files and Qoder’s conversation history.
+
+<Steps>
+
+<Step title="Install the worker dependencies">
+
+Copy the example files into a Node.js project with `"type": "module"` in its package manifest. Install the dependencies with Node.js 22.19 or later.
+
+```sh
+npm add @rivet-dev/sandbox-adapter e2b rivetkit
+npm add -D tsx
+```
+
+Create an [E2B key](https://e2b.dev/dashboard) and a [Qoder personal access token](https://qoder.com/account/integrations). Set both environment variables on the worker.
+
+```sh
+export E2B_API_KEY="your-e2b-key"
+export QODER_PERSONAL_ACCESS_TOKEN="your-qoder-token"
+```
+
+<Warning>
+The worker passes the Qoder token to the prompt process. Commands Qoder starts may inherit it. Use a scoped token and [authorize access to the Actor](/docs/authentication) before exposing it to users. Connected clients can see the tool output.
+</Warning>
+
+</Step>
+
+<Step title="Run the native CLI">
+
+<CodeSnippet file="examples/docs/run-qoder/cli.ts" title="cli.ts" highlight="command,events" />
+
+The first connection installs a pinned version of `@qoder-ai/qodercli` in the sandbox. The sandbox needs Node.js 20.9 or later, npm, and network access to the npm registry and Qoder. The installer skips an existing executable.
+
+`qodercli -p --output-format stream-json` runs one turn and prints one JSON event per line. The command keeps Qoder’s permission checks enabled. Use a prompt that can finish without interactive approval.
+
+The example uses the CLI’s default model. Run `qodercli --list-models` with the same account to see available models. To select one, add `--model` and the model name or custom model ID before the `--` in `command`.
+
+`runQoder` decodes the stream across chunk boundaries and forwards the original events, including tool calls. It reads the session ID from the initialization or result event. A successful result supplies the answer. Timeouts, nonzero exits, error results, and missing results fail the action.
+
+</Step>
+
+<Step title="Store the session and transcript">
+
+<CodeSnippet file="examples/docs/run-qoder/session.ts" title="session.ts" highlight="db,prompt" />
+
+The Actor key identifies the conversation in your app. The Actor stores the sandbox ID and Qoder’s own session ID in SQLite. After a successful turn, it saves the session ID and appends the prompt and answer to the transcript. The Actor rejects concurrent prompts. Retry once the current turn finishes.
+
+</Step>
+
+<Step title="Reconnect to the sandbox">
+
+<CodeSnippet file="examples/docs/run-qoder/session.ts" title="session.ts" highlight="provider,sandbox,lifecycle" />
+
+When the Actor sleeps, it pauses the sandbox. The next prompt reconnects and passes the saved ID to `--resume`. Qoder finds its session files in the same sandbox. If E2B has deleted the sandbox, the Actor creates a replacement and clears the old CLI session ID. Your app can still read the transcript, but Qoder starts a fresh conversation. Destroying the Actor also deletes its sandbox.
+
+</Step>
+
+<Step title="Send a prompt and a follow-up">
+
+Register the Actor and start the worker.
+
+<CodeSnippet file="examples/docs/run-qoder/server.ts" title="server.ts" />
+
+```sh
+npx tsx server.ts
+```
+
+Run the client in another terminal.
+
+<CodeSnippet file="examples/docs/run-qoder/client.ts" title="client.ts" />
+
+```sh
+npx tsx client.ts
+```
+
+The first prompt asks about binary search. The next asks about its time complexity without repeating the algorithm’s name. Check the streamed events and the four transcript entries. Use a new Actor key to start a separate conversation.
+
+</Step>
+
+</Steps>
+
+## Related guides
+
+- [Qoder’s scripting reference](https://docs.qoder.com/cli/run-in-scripts) covers headless execution and JSON output.
+- [Claude Code](/guides/run-claude-code) and [Codex](/guides/run-codex) use the same Actor and sandbox pattern with their own CLI commands.
+- [Sandbox Agent](/sandbox-agent/docs/agents/qoder) provides a shared HTTP API for Qoder and other agents, including interactive permission requests.

@@ -167,8 +167,15 @@ struct AcpPendingRequest {
 
 #[derive(Debug, Clone)]
 enum AcpPendingKind {
-    Permission,
+    Permission(Vec<AcpPermissionOption>),
     Question,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AcpPermissionOption {
+    kind: String,
+    option_id: String,
 }
 
 struct AdapterState {
@@ -2665,12 +2672,20 @@ async fn oc_permission_respond(
         return internal_error(err);
     }
 
-    let reply = match body.response.as_deref() {
-        Some("allow") => "once",
-        Some("deny") => "reject",
-        Some("always") => "always",
-        _ => "once",
+    let Some(reply) = permission_reply(body.response.as_deref()) else {
+        return bad_request("Invalid permission response");
     };
+    {
+        let projection = state.projection.lock().await;
+        if projection
+            .permissions
+            .get(&permission_id)
+            .and_then(|p| p["sessionID"].as_str())
+            != Some(&session_id)
+        {
+            return not_found("Permission request not found");
+        }
+    }
 
     if let Err(err) = resolve_permission_inner(&state, &session_id, &permission_id, reply).await {
         return internal_error(err);
@@ -2688,7 +2703,9 @@ async fn oc_permission_reply(
         return internal_error(err);
     }
 
-    let reply = body.reply.unwrap_or_else(|| "once".to_string());
+    let Some(reply) = permission_reply(body.reply.as_deref()) else {
+        return bad_request("Invalid permission reply");
+    };
     let session_id = {
         let projection = state.projection.lock().await;
         projection
@@ -2703,7 +2720,7 @@ async fn oc_permission_reply(
         return not_found("Permission request not found");
     };
 
-    if let Err(err) = resolve_permission_inner(&state, &session_id, &request_id, &reply).await {
+    if let Err(err) = resolve_permission_inner(&state, &session_id, &request_id, reply).await {
         return internal_error(err);
     }
 
@@ -2925,44 +2942,70 @@ async fn oc_provider_oauth_callback() -> Response {
     (StatusCode::OK, Json(json!(true))).into_response()
 }
 
+fn permission_reply(value: Option<&str>) -> Option<&'static str> {
+    match value {
+        Some("allow" | "once") => Some("once"),
+        Some("deny" | "reject") => Some("reject"),
+        Some("always") => Some("always"),
+        _ => None,
+    }
+}
+
 async fn resolve_permission_inner(
     state: &Arc<AdapterState>,
     session_id: &str,
     permission_id: &str,
     reply: &str,
 ) -> Result<(), String> {
-    // If there's a pending ACP request for this permission, forward the
-    // response to the agent process.
-    let pending = state.acp_request_ids.lock().await.remove(permission_id);
-
-    if let Some(pending) = &pending {
-        if let Some(dispatch) = state.config.acp_dispatch.as_ref() {
-            let agent_session_id = {
-                let projection = state.projection.lock().await;
-                projection
-                    .sessions
-                    .get(session_id)
-                    .map(|s| s.meta.agent_session_id.clone())
+    let mut reply = reply;
+    if let Some(dispatch) = state.config.acp_dispatch.as_ref() {
+        let server_id = {
+            let projection = state.projection.lock().await;
+            let session = projection
+                .sessions
+                .get(session_id)
+                .ok_or("Session not found")?;
+            (session.meta.agent != "mock").then(|| session.meta.agent_session_id.clone())
+        };
+        if let Some(server_id) = server_id {
+            let pending = state
+                .acp_request_ids
+                .lock()
+                .await
+                .remove(permission_id)
+                .ok_or("Permission request is no longer pending")?;
+            let AcpPendingKind::Permission(options) = &pending.kind else {
+                return Err("Expected a permission request".into());
             };
-            if let Some(server_id) = agent_session_id {
-                let option_kind = match reply {
-                    "always" => "allow_always",
-                    "reject" | "deny" => "reject_once",
-                    _ => "allow_once",
-                };
-                let response = json!({
-                    "jsonrpc": "2.0",
-                    "id": pending.jsonrpc_id,
-                    "result": {
-                        "outcome": "selected",
-                        "selectedOption": {
-                            "kind": option_kind
-                        }
-                    }
-                });
-                if let Err(err) = dispatch.post(&server_id, None, response).await {
-                    warn!(?err, "failed to forward permission response to ACP agent");
+            let kind = match reply {
+                "once" => "allow_once",
+                "always" => "allow_always",
+                _ => "reject_once",
+            };
+            // ACP option IDs are opaque. Multiple choices of one kind can grant
+            // different scopes, so never guess when OpenCode cannot distinguish them.
+            let mut matches = options.iter().filter(|option| option.kind == kind);
+            let outcome = match (matches.next(), matches.next()) {
+                (Some(option), None) if !option.option_id.is_empty() => {
+                    json!({"outcome":"selected", "optionId":option.option_id})
                 }
+                _ => {
+                    reply = "reject";
+                    json!({"outcome":"cancelled"})
+                }
+            };
+            let response = json!({
+                "jsonrpc": "2.0",
+                "id": pending.jsonrpc_id,
+                "result": {"outcome": outcome},
+            });
+            if let Err(err) = dispatch.post(&server_id, None, response).await {
+                state
+                    .acp_request_ids
+                    .lock()
+                    .await
+                    .insert(permission_id.to_string(), pending);
+                return Err(err);
             }
         }
     }
@@ -3491,6 +3534,7 @@ fn provider_to_agent(provider_id: &str) -> String {
         "codex" => "codex".to_string(),
         "claude" => "claude".to_string(),
         "opencode" => "opencode".to_string(),
+        "qoder" => "qoder".to_string(),
         _ => "mock".to_string(),
     }
 }
@@ -3553,7 +3597,7 @@ fn default_model_for_provider(provider_id: &str) -> Option<&'static str> {
     match provider_id {
         "mock" => Some("mock"),
         "amp" => Some("smart"),
-        "claude" => Some("default"),
+        "claude" | "qoder" => Some("default"),
         "codex" => Some("gpt-5"),
         _ => None,
     }
@@ -3578,6 +3622,7 @@ fn default_for_agent(agent: &str) -> Option<(&'static str, &'static str)> {
         "mock" => Some(("mock", "mock")),
         "amp" => Some(("amp", "smart")),
         "claude" => Some(("claude", "default")),
+        "qoder" => Some(("qoder", "default")),
         "codex" => Some(("codex", "gpt-5")),
         _ => None,
     }
@@ -3731,12 +3776,24 @@ async fn acp_sse_translation_task(
             Some("session/request_permission") => {
                 let request_id = state.next_id("perm_");
                 let params = payload.get("params").cloned().unwrap_or(json!({}));
+                let mut metadata = params.get("metadata").cloned().unwrap_or_else(|| json!({}));
+                // Standard ACP requests describe the action and approval scopes here.
+                // Keep the existing OpenCode metadata for agents that supply it.
+                if params["toolCall"].is_object() {
+                    if !metadata.is_object() {
+                        metadata = json!({});
+                    }
+                    metadata["toolCall"] = params["toolCall"].clone();
+                    if params["options"].is_array() {
+                        metadata["options"] = params["options"].clone();
+                    }
+                }
                 let permission_request = json!({
                     "id": request_id,
                     "sessionID": session_id,
                     "permission": params.get("permission").and_then(Value::as_str).unwrap_or("execute"),
                     "patterns": params.get("patterns").cloned().unwrap_or(json!(["*"])),
-                    "metadata": params.get("metadata").cloned().unwrap_or(json!({})),
+                    "metadata": metadata,
                     "always": [],
                 });
 
@@ -3747,7 +3804,10 @@ async fn acp_sse_translation_task(
                         AcpPendingRequest {
                             opencode_session_id: session_id.clone(),
                             jsonrpc_id: jrpc_id,
-                            kind: AcpPendingKind::Permission,
+                            kind: AcpPendingKind::Permission(
+                                serde_json::from_value(params["options"].clone())
+                                    .unwrap_or_default(),
+                            ),
                         },
                     );
                 }

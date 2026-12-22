@@ -1,8 +1,7 @@
 import {
+  type AcpEnvelopeDirection,
   AcpHttpClient,
   AcpRpcError,
-  PROTOCOL_VERSION,
-  type AcpEnvelopeDirection,
   type AnyMessage,
   type AuthMethod,
   type CancelNotification,
@@ -10,20 +9,21 @@ import {
   type NewSessionResponse,
   type PermissionOption,
   type PermissionOptionKind,
+  PROTOCOL_VERSION,
   type PromptRequest,
   type PromptResponse,
   type RequestPermissionRequest,
   type RequestPermissionResponse,
   type SessionConfigOption,
-  type SessionNotification,
   type SessionModeState,
-  type SetSessionConfigOptionResponse,
+  type SessionNotification,
   type SetSessionConfigOptionRequest,
-  type SetSessionModeResponse,
+  type SetSessionConfigOptionResponse,
   type SetSessionModeRequest,
+  type SetSessionModeResponse,
 } from "acp-http-client";
+import { type DesktopStreamConnectOptions, DesktopStreamSession } from "./desktop-stream.ts";
 import type { SandboxProvider } from "./providers/types.ts";
-import { DesktopStreamSession, type DesktopStreamConnectOptions } from "./desktop-stream.ts";
 import {
   type AcpServerListResponse,
   type AgentInfo,
@@ -38,6 +38,7 @@ import {
   type DesktopKeyboardDownRequest,
   type DesktopKeyboardPressRequest,
   type DesktopKeyboardTypeRequest,
+  type DesktopKeyboardUpRequest,
   type DesktopLaunchRequest,
   type DesktopLaunchResponse,
   type DesktopMouseClickRequest,
@@ -47,7 +48,6 @@ import {
   type DesktopMousePositionResponse,
   type DesktopMouseScrollRequest,
   type DesktopMouseUpRequest,
-  type DesktopKeyboardUpRequest,
   type DesktopOpenRequest,
   type DesktopOpenResponse,
   type DesktopRecordingInfo,
@@ -88,17 +88,17 @@ import {
   type ProcessInputResponse,
   type ProcessListQuery,
   type ProcessListResponse,
-  type ProcessOwner,
   type ProcessLogEntry,
   type ProcessLogsQuery,
   type ProcessLogsResponse,
+  type ProcessOwner,
   type ProcessRunRequest,
   type ProcessRunResponse,
   type ProcessSignalQuery,
   type ProcessTerminalClientFrame,
-  type ProcessTerminalServerFrame,
   type ProcessTerminalResizeRequest,
   type ProcessTerminalResizeResponse,
+  type ProcessTerminalServerFrame,
   type SessionEvent,
   type SessionPersistDriver,
   type SessionRecord,
@@ -2489,7 +2489,9 @@ export class SandboxAgent {
 
     if (extra) {
       const merged = new Headers(extra);
-      merged.forEach((value, key) => headers.set(key, value));
+      merged.forEach((value, key) => {
+        headers.set(key, value);
+      });
     }
 
     return headers;
@@ -2610,7 +2612,7 @@ async function decodeTerminalBytes(data: unknown): Promise<Uint8Array> {
   throw new Error(`Unsupported terminal frame payload: ${String(data)}`);
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
+export function bytesToBase64(bytes: Uint8Array): string {
   if (typeof Buffer !== "undefined") {
     return Buffer.from(bytes).toString("base64");
   }

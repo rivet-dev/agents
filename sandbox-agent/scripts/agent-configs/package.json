@@ -7,6 +7,7 @@
     "dump:claude": "npx tsx dump.ts --agent claude",
     "dump:codex": "npx tsx dump.ts --agent codex",
     "dump:opencode": "npx tsx dump.ts --agent opencode",
+    "dump:qoder": "npx tsx dump.ts --agent qoder",
     "dump:cursor": "npx tsx dump.ts --agent cursor",
     "check-types": "tsc --noEmit"
   },
