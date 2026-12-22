@@ -59,6 +59,10 @@
               "href": "/sandbox-agent/docs/deploy/modal"
             },
             {
+              "title": "PC Place",
+              "href": "/sandbox-agent/docs/deploy/pcplace"
+            },
+            {
               "title": "BoxLite",
               "href": "/sandbox-agent/docs/deploy/boxlite"
             },

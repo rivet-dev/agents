@@ -54,6 +54,10 @@
     "./sprites": {
       "types": "./dist/providers/sprites.d.ts",
       "import": "./dist/providers/sprites.js"
+    },
+    "./pcplace": {
+      "types": "./dist/providers/pcplace.d.ts",
+      "import": "./dist/providers/pcplace.js"
     }
   },
   "peerDependencies": {

@@ -1,0 +1,59 @@
+---
+title: "PC Place"
+description: "Deploy Sandbox Agent on a PC Place VM."
+---
+
+## Prerequisites
+
+- `PCPLACE_API_KEY` (a `pcp_…` token from [pc.place](https://pc.place/docs/agents.md))
+- `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`
+
+## TypeScript example
+
+```bash
+npm install sandbox-agent@0.5.x
+```
+
+```typescript
+import { SandboxAgent } from "sandbox-agent";
+import { pcplace } from "sandbox-agent/pcplace";
+
+const env: Record<string, string> = {};
+if (process.env.ANTHROPIC_API_KEY) env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+if (process.env.OPENAI_API_KEY) env.OPENAI_API_KEY = process.env.OPENAI_API_KEY;
+
+const sdk = await SandboxAgent.start({
+  sandbox: pcplace({ env }),
+});
+
+try {
+  const session = await sdk.createSession({ agent: "claude" });
+  const response = await session.prompt([
+    { type: "text", text: "Summarize this repository" },
+  ]);
+  console.log(response.stopReason);
+} finally {
+  await sdk.destroySandbox();
+}
+```
+
+The `pcplace` provider creates an always-on Linux VM (Ubuntu 24.04), installs Node.js, Sandbox Agent and the agents, and starts the server. The server listens with a token of its own at `https://3000-<name>.on.pc.place`; the provider reads the token from the VM, so nothing else can reach the server.
+
+- `sdk.pauseSandbox()` pauses the VM. Its memory is kept, so the server and running agents carry on when you reconnect with the same `sandboxId`. A paused VM pays only for its disk.
+- `sdk.destroySandbox()` and `sdk.killSandbox()` delete the VM.
+- `env` goes to the server and the agents it runs.
+
+Pass `create` to choose the size (`1gb` to `32gb` of RAM; default `4gb`), boot from one of your images, or add volumes:
+
+```typescript
+const sdk = await SandboxAgent.start({
+  sandbox: pcplace({
+    create: { size: "8gb", image: "my-agent-image" },
+    installAgents: ["claude"],
+  }),
+});
+```
+
+## Faster cold starts
+
+Save a VM that already has Sandbox Agent and your agents installed as an image (`POST /v1/images` with `from_pc`), then pass it as `create.image`. The provider skips the installs it finds done. See [Images](https://pc.place/docs/agents.md).
