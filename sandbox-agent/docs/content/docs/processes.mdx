@@ -67,6 +67,61 @@ curl -X POST "http://127.0.0.1:2468/v1/processes/run" \
 ```
 </CodeGroup>
 
+## Check an existing hosted Chrome browser
+
+Use a one-shot process to run a Playwright check against a Chrome browser that is already running. Install `playwright-core` in the sandbox's project and supply the complete, authorized `wss://` URL to the process as `HOSTED_CHROME_CDP_URL` through the sandbox's secret or environment configuration. The [Cloudbrowser CDP guide](https://cloudbrowser.tv/docs/connections) shows one way to obtain a browser endpoint.
+
+Save this file as `check-hosted-chrome.mjs` in the sandbox's project.
+
+```js
+import { chromium } from "playwright-core";
+
+async function main() {
+  const endpoint = process.env.HOSTED_CHROME_CDP_URL;
+  if (!endpoint || URL.parse(endpoint)?.protocol !== "wss:") {
+    throw new Error("A hosted Chrome CDP WebSocket URL is required.");
+  }
+
+  const browser = await chromium.connectOverCDP(endpoint, { timeout: 10_000 });
+  try {
+    const context = await browser.newContext();
+    try {
+      const page = await context.newPage();
+      await page.goto("data:text/html,<title>Hosted Chrome check</title>", { timeout: 5_000 });
+      console.log(await page.title());
+    } finally {
+      await context.close();
+    }
+  } finally {
+    await browser.close();
+  }
+}
+
+main().catch(() => {
+  console.error("Hosted Chrome check failed. Verify the browser state and CDP link.");
+  process.exitCode = 1;
+});
+```
+
+Run it with the SDK from the directory containing the script. This example uses `/workspace` as the project directory.
+
+```ts
+const result = await sdk.runProcess({
+  command: "node",
+  args: ["check-hosted-chrome.mjs"],
+  cwd: "/workspace",
+  timeoutMs: 25000,
+  maxOutputBytes: 4096,
+});
+
+if (result.timedOut || result.exitCode !== 0) {
+  throw new Error("The hosted Chrome check did not complete successfully.");
+}
+console.log(result.stdout.trim()); // Hosted Chrome check
+```
+
+The process sends a synthetic page to Chrome, reads its title and closes the temporary browser context. The browser provider still owns the Chrome instance. Stop it through that provider when you are finished.
+
 ## Managed processes
 
 Create a long-lived process that you can interact with, monitor, and stop later.
