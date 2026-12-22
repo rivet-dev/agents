@@ -4076,32 +4076,42 @@ async fn translate_session_update(
                 .get("toolCallId")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
-            let status = update
-                .get("status")
-                .and_then(Value::as_str)
-                .unwrap_or("completed");
-            let output = update
-                .get("content")
-                .and_then(|v| v.as_array())
-                .and_then(|arr| {
-                    arr.iter()
-                        .filter_map(|c| c.get("text").and_then(Value::as_str))
-                        .next()
-                })
-                .unwrap_or("");
             let now = now_ms();
-            let part = json!({
-                "id": format!("part_tc_{call_id}"),
-                "sessionID": session_id,
-                "messageID": message_id,
-                "type": "tool",
-                "callID": call_id,
-                "state": {
-                    "status": status,
-                    "output": output,
-                    "time": {"end": now}
-                }
+            // Update the part created by the initial `tool_call` so the
+            // client sees one tool whose state transitions, not a second one.
+            let existing = find_tool_part(state, session_id, message_id, call_id).await;
+            let mut part = existing.unwrap_or_else(|| {
+                let tool_title = update
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("unknown");
+                let part_id = format!("part_{message_id}_{part_counter}");
+                *part_counter += 1;
+                json!({
+                    "id": part_id,
+                    "sessionID": session_id,
+                    "messageID": message_id,
+                    "type": "tool",
+                    "callID": call_id,
+                    "tool": tool_title,
+                    "state": {
+                        "status": "running",
+                        "input": {},
+                        "title": tool_title,
+                        "metadata": {},
+                        "time": {"start": now}
+                    }
+                })
             });
+            apply_tool_call_update(&mut part, update, now);
+            let env = json!({
+                "jsonrpc":"2.0",
+                "method":"_sandboxagent/opencode/message",
+                "params":{"message":{"info":{"id": message_id},"parts":[part.clone()]}}
+            });
+            if let Err(err) = state.persist_event(session_id, "agent", &env).await {
+                warn!(?err, "failed to persist ACP tool call update");
+            }
             state.emit_event(json!({
                 "type":"message.part.updated",
                 "properties":{
@@ -4119,6 +4129,91 @@ async fn translate_session_update(
                 "translate_session_update: unhandled sessionUpdate kind"
             );
         }
+    }
+}
+
+async fn find_tool_part(
+    state: &Arc<AdapterState>,
+    session_id: &str,
+    message_id: &str,
+    call_id: &str,
+) -> Option<Value> {
+    let projection = state.projection.lock().await;
+    projection
+        .sessions
+        .get(session_id)?
+        .messages
+        .iter()
+        .find(|message| message.info.get("id").and_then(Value::as_str) == Some(message_id))?
+        .parts
+        .iter()
+        .find(|part| {
+            part.get("type").and_then(Value::as_str) == Some("tool")
+                && part.get("callID").and_then(Value::as_str) == Some(call_id)
+        })
+        .cloned()
+}
+
+/// Maps an ACP `ToolCallStatus` to an OpenCode `ToolState` status.
+fn opencode_tool_status(acp_status: &str) -> &str {
+    match acp_status {
+        "pending" => "pending",
+        "in_progress" => "running",
+        "failed" => "error",
+        other => other,
+    }
+}
+
+/// Extracts the text output from ACP `ToolCallContent` items.
+fn tool_call_output_text(update: &Value) -> Option<String> {
+    let texts: Vec<&str> = update
+        .get("content")?
+        .as_array()?
+        .iter()
+        .filter_map(|item| {
+            item.pointer("/content/text")
+                .or_else(|| item.get("text"))
+                .and_then(Value::as_str)
+        })
+        .collect();
+    if texts.is_empty() {
+        None
+    } else {
+        Some(texts.join("\n"))
+    }
+}
+
+fn apply_tool_call_update(part: &mut Value, update: &Value, now: i64) {
+    let output = tool_call_output_text(update);
+    let state = &mut part["state"];
+    if !state.is_object() {
+        *state = json!({});
+    }
+    if let Some(title) = update.get("title").and_then(Value::as_str) {
+        state["title"] = json!(title);
+    }
+    if let Some(input) = update.get("rawInput") {
+        state["input"] = input.clone();
+    }
+    if let Some(status) = update.get("status").and_then(Value::as_str) {
+        state["status"] = json!(opencode_tool_status(status));
+    }
+    if let Some(output) = output.as_deref() {
+        state["output"] = json!(output);
+    }
+    match state.get("status").and_then(Value::as_str) {
+        Some("completed") => {
+            if state.get("output").is_none() {
+                state["output"] = json!("");
+            }
+            state["time"]["end"] = json!(now);
+        }
+        Some("error") => {
+            let error = output.unwrap_or_else(|| "Tool call failed".to_string());
+            state["error"] = json!(error);
+            state["time"]["end"] = json!(now);
+        }
+        _ => {}
     }
 }
 
@@ -4360,4 +4455,176 @@ fn internal_error(message: String) -> Response {
         Json(json!({"errors":[{"message": message}]})),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> Arc<AdapterState> {
+        let sqlite_path = std::env::temp_dir()
+            .join(format!(
+                "opencode-adapter-test-{}.db",
+                runtime_unique_seed()
+            ))
+            .to_string_lossy()
+            .to_string();
+        let connect = SqliteConnectOptions::from_str(&format!("sqlite://{sqlite_path}"))
+            .unwrap()
+            .create_if_missing(true);
+        let (event_broadcaster, _) = broadcast::channel(EVENT_CHANNEL_SIZE);
+        Arc::new(AdapterState {
+            config: OpenCodeAdapterConfig::default(),
+            sqlite_path,
+            sqlite_connect_options: connect,
+            proxy_http_client: reqwest::Client::new(),
+            pool: OnceCell::new(),
+            initialized: OnceCell::new(),
+            project_id: "proj_test".to_string(),
+            projection: Mutex::new(Projection::default()),
+            pending_replay: Mutex::new(HashMap::new()),
+            agent_connections: Mutex::new(HashMap::new()),
+            event_broadcaster,
+            event_log: StdMutex::new(VecDeque::new()),
+            next_event_id: AtomicU64::new(1),
+            next_id: AtomicU64::new(1),
+            acp_initialized: Mutex::new(HashMap::new()),
+            acp_request_ids: Mutex::new(HashMap::new()),
+            last_user_message_id: Mutex::new(HashMap::new()),
+        })
+    }
+
+    async fn send_update(
+        state: &Arc<AdapterState>,
+        part_counter: &mut u64,
+        text_accum: &mut String,
+        text_part_id: &mut Option<String>,
+        update: Value,
+    ) {
+        translate_session_update(
+            state,
+            "ses_test",
+            "msg_test_assistant",
+            part_counter,
+            text_accum,
+            text_part_id,
+            "/",
+            "mock",
+            "mock",
+            "mock",
+            &json!({ "sessionId": "acp_ses_test", "update": update }),
+        )
+        .await;
+    }
+
+    async fn run_tool_call(final_update: Value) -> (Vec<Value>, Vec<Value>) {
+        let state = test_state();
+        state.ensure_initialized().await.unwrap();
+        state
+            .ensure_session("ses_test", "/".to_string())
+            .await
+            .unwrap();
+        let mut events = state.event_broadcaster.subscribe();
+        let mut part_counter = 0;
+        let mut text_accum = String::new();
+        let mut text_part_id = None;
+
+        send_update(
+            &state,
+            &mut part_counter,
+            &mut text_accum,
+            &mut text_part_id,
+            json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": "call_1",
+                "title": "bash",
+                "status": "pending",
+                "rawInput": { "command": "ls" }
+            }),
+        )
+        .await;
+        send_update(
+            &state,
+            &mut part_counter,
+            &mut text_accum,
+            &mut text_part_id,
+            final_update,
+        )
+        .await;
+
+        let mut emitted = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if event.payload["type"] == "message.part.updated"
+                && event.payload["properties"]["part"]["type"] == "tool"
+            {
+                emitted.push(event.payload["properties"]["part"].clone());
+            }
+        }
+        let stored = find_message_parts(&state).await;
+        (emitted, stored)
+    }
+
+    async fn find_message_parts(state: &Arc<AdapterState>) -> Vec<Value> {
+        let projection = state.projection.lock().await;
+        projection.sessions["ses_test"]
+            .messages
+            .iter()
+            .find(|message| message.info["id"] == "msg_test_assistant")
+            .map(|message| message.parts.clone())
+            .unwrap_or_default()
+    }
+
+    #[tokio::test]
+    async fn tool_call_update_completes_the_original_tool_part() {
+        let (emitted, stored) = run_tool_call(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_1",
+            "status": "completed",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "file.txt" } }]
+        }))
+        .await;
+
+        assert_eq!(emitted.len(), 2);
+        let (started, finished) = (&emitted[0], &emitted[1]);
+        assert_eq!(finished["id"], started["id"]);
+        assert_eq!(finished["tool"], "bash");
+        assert_eq!(finished["state"]["status"], "completed");
+        assert_eq!(finished["state"]["output"], "file.txt");
+        assert_eq!(finished["state"]["input"], json!({ "command": "ls" }));
+        assert_eq!(finished["state"]["title"], "bash");
+        assert_eq!(
+            finished["state"]["time"]["start"],
+            started["state"]["time"]["start"]
+        );
+        assert!(finished["state"]["time"]["end"].is_i64());
+
+        let tool_parts: Vec<_> = stored
+            .iter()
+            .filter(|part| part["type"] == "tool")
+            .collect();
+        assert_eq!(tool_parts.len(), 1);
+        assert_eq!(tool_parts[0], finished);
+    }
+
+    #[tokio::test]
+    async fn tool_call_update_maps_acp_statuses() {
+        let (emitted, _) = run_tool_call(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_1",
+            "status": "in_progress"
+        }))
+        .await;
+        assert_eq!(emitted[1]["state"]["status"], "running");
+        assert!(emitted[1]["state"]["time"]["end"].is_null());
+
+        let (emitted, _) = run_tool_call(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "call_1",
+            "status": "failed",
+            "content": [{ "type": "content", "content": { "type": "text", "text": "permission denied" } }]
+        }))
+        .await;
+        assert_eq!(emitted[1]["state"]["status"], "error");
+        assert_eq!(emitted[1]["state"]["error"], "permission denied");
+    }
 }
