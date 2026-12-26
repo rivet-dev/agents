@@ -9,11 +9,7 @@ vi.mock("e2b", async (importOriginal) => {
 	const actual = await importOriginal<typeof import("e2b")>();
 	return {
 		...actual,
-		Sandbox: Object.assign(
-			class {},
-			actual.Sandbox,
-			{ connect: connectMock },
-		),
+		Sandbox: Object.assign(class {}, actual.Sandbox, { connect: connectMock }),
 	};
 });
 
@@ -35,14 +31,19 @@ describe("e2bProvider exec abort handling", () => {
 		controller.abort();
 
 		await expect(
-			sandbox.exec("sleep 10", { cwd: "/home/user", signal: controller.signal }),
+			sandbox.exec("sleep 10", {
+				cwd: "/home/user",
+				signal: controller.signal,
+			}),
 		).rejects.toThrow("aborted");
 		expect(run).not.toHaveBeenCalled();
 	});
 
 	test("kills handle and rejects when signal aborts during command startup", async () => {
 		const kill = vi.fn().mockResolvedValue(true);
-		const wait = vi.fn().mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
+		const wait = vi
+			.fn()
+			.mockResolvedValue({ exitCode: 0, stdout: "", stderr: "" });
 		let resolveRun!: (handle: { kill: typeof kill; wait: typeof wait }) => void;
 		const run = vi.fn(
 			() =>
