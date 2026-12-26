@@ -57,6 +57,7 @@ function e2bSandbox(sandbox: E2BSandbox, cwd: string): Sandbox {
 	return {
 		cwd,
 		exec: async (command, options) => {
+			if (options.signal?.aborted) throw new Error("aborted");
 			const handle = await sandbox.commands.run(command, {
 				background: true,
 				cwd: options.cwd,
@@ -66,6 +67,10 @@ function e2bSandbox(sandbox: E2BSandbox, cwd: string): Sandbox {
 				onStdout: (data) => options.onData?.(Buffer.from(data)),
 				onStderr: (data) => options.onData?.(Buffer.from(data)),
 			});
+			if (options.signal?.aborted) {
+				await handle.kill();
+				throw new Error("aborted");
+			}
 			const kill = () => void handle.kill();
 			options.signal?.addEventListener("abort", kill, { once: true });
 			const result = await handle
