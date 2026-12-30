@@ -118,6 +118,7 @@ function agentOSSandbox(handle: AgentOSActorHandle, cwd: string): Sandbox {
 	return {
 		cwd,
 		exec: async (command, options) => {
+			if (options.signal?.aborted) throw new Error("aborted");
 			const id = await process.spawn({
 				command: "sh",
 				args: ["-c", command],
